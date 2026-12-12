@@ -12,7 +12,7 @@
 
 内置数据库（PostgreSQL / MySQL / openGauss / KingbaseES / DM8）与 Redis 走同一机制：二进制在 Base 层，部署脚本在 `sdks/` 下，目录在即启用、首启自动初始化，数据默认落容器可写层（容器重建即清空，`docker restart` 保留）。
 
-apt 安装清单（`sdks/apt-list/`）只需维护一个 `packages.txt`：一行一个包名，容器启动时自动装上尚未安装的包。
+apt 安装清单（`sdks/apt-list/`）只需维护一个 `packages.txt`：支持声明第三方 apt 源、普通包名与版本锁定（默认包含 Claude Desktop 与 VS Code，数据与 MDM 文件清单见 `sdks/README.md`），容器启动时按需安装且已安装包自动跳过。
 
 - 官方模板（`sdks/flutter|android|gradle|rust|apk-tools/SDK.sh`、六个数据库目录与 apt 安装清单）随仓库自带，clone 即用；
 - 只需要其中几个 → compose `environment:` 设 `ENABLE_<目录名大写>=0`；版本覆盖（`FLUTTER_VERSION` 等）同样加进 `environment:`；
@@ -44,6 +44,18 @@ apt 安装清单（`sdks/apt-list/`）只需维护一个 `packages.txt`：一行
 启动后在 `docker logs` 里看 `[X11]` 这一行：已连通即可用；未连通时该行带着原因与修复命令，容器不因此退出，启用了 healthcheck 时健康检查同时为不健康，宿主机重新放行后自动恢复。容器内执行 `xdpyinfo | head -3` 可以随时复验。
 
 宿主机会话提供 X 设置时（GNOME 等桌面默认如此），字体、主题与缩放随 X 连接取自宿主机会话，不需要挂载宿主机的配置目录。放行只在当前桌面会话有效，宿主机重新登录后需要再执行一次第 1 步。
+
+### 同步容器 GUI 应用到宿主机菜单
+
+仓库内置了宿主机同步脚本 [`scripts/docker-app-sync.sh`](scripts/docker-app-sync.sh)，可将容器内**用户安装的 GUI 应用**（如经 `sdks/apt-list` 安装的 Claude Desktop、VS Code 等）的 `.desktop` 与高清图标同步到宿主机 `~/.local/share/applications`，并在 GNOME 下归类为以容器命名的应用文件夹：
+
+```bash
+./scripts/docker-app-sync.sh              # 默认同步容器 Development（仅用户安装的 GUI 应用）
+./scripts/docker-app-sync.sh --all        # 同时包含镜像预装的可见 GUI 应用
+./scripts/docker-app-sync.sh --clean      # 清理宿主机生成的菜单项、图标与 GNOME 文件夹
+```
+
+脚本会自动识别容器主账号（`development`）、真实家目录（`HOME=/home/development`）与 `DISPLAY`，并自动过滤镜像预装应用以及 `NoDisplay=true`、`Hidden=true`、`Terminal=true` 条目；容器内增删软件后重新执行即可对齐。
 
 ## 账号与权限
 

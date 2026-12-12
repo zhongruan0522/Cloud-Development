@@ -10,7 +10,7 @@ app-config
 .config
 .cache
 .local
-# 挂载式 SDK 目录：纯运行期挂载内容（SDK.sh 官方模板 + 下载本体），不进镜像，
-# 也不随本地构建上下文传输（用户本地 sdks/ 可能已有 GB 级下载产物）
+# 挂载式 SDK 目录与宿主机辅助脚本：纯运行期/宿主机内容，不进镜像构建上下文
 sdks
+scripts
 *.log

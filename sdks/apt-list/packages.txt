@@ -1,2 +1,47 @@
-# apt 安装清单：一行一个包名（Debian 包名），# 之后是注释。
-# 改完后重启容器生效；容器重建后下次启动会按本清单自动重装。
+# apt 安装清单（sdks/apt-list/packages.txt）
+#
+# 语法说明：
+#   - 空行与 # 注释忽略
+#   - [repo:<名称>] 声明第三方 apt 源（仅在存在待安装包时按需补齐公钥与源配置；
+#     若 /etc/apt 下已手动配置同一 URI 则保留现有配置不重复写入）
+#       key_url    : GPG 公钥下载地址（必填）
+#       key_path   : 公钥保存路径（必填，通常在 /usr/share/keyrings/）
+#       key_mode   : raw（默认，原样保存 .asc）| dearmor（转为二进制 .gpg）
+#       key_fpr    : 可选，40 位十六进制主指纹校验
+#       uri        : 仓库 URI（必填）
+#       suites     : 发行版代号（必填，支持 $(codename)）
+#       components : 组件（必填，如 main）
+#       arch       : 可选，架构列表（支持 $(arch)，默认当前架构）
+#       format     : sources（默认，deb822 .sources）| list（单行 .list）
+#   - [packages] 声明待安装包（可省略节头，未写节头时默认归属 [packages]）
+#       <包名>            未安装时安装最新版；已安装即跳过
+#       <包名>=<版本号>    锁定版本安装（已装同版本即跳过，安装后自动 apt-mark hold）
+#
+# 改完后重启容器生效，或在容器内手动执行：sudo bash /opt/sdks/apt-list/SDK.sh
+# 各软件用户数据与 MDM 组织策略文件清单见 sdks/README.md。
+
+[repo:claude-desktop]
+key_url    = https://downloads.claude.ai/claude-desktop/key.asc
+key_path   = /usr/share/keyrings/claude-desktop-archive-keyring.asc
+key_mode   = raw
+key_fpr    = 31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE
+uri        = https://downloads.claude.ai/claude-desktop/apt/stable
+suites     = stable
+components = main
+arch       = $(arch)
+format     = list
+
+[repo:vscode]
+key_url    = https://packages.microsoft.com/keys/microsoft.asc
+key_path   = /usr/share/keyrings/microsoft.gpg
+key_mode   = dearmor
+key_fpr    = BC528686B50D79E339D3721CEB3E94ADBE1229CF
+uri        = https://packages.microsoft.com/repos/code
+suites     = stable
+components = main
+arch       = $(arch)
+format     = sources
+
+[packages]
+claude-desktop=19.9903.1
+code

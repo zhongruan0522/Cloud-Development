@@ -4,7 +4,7 @@
 
 内置数据库与 Redis 走同一机制：二进制由 Base 层安装，这里只放部署脚本，目录在即启用、首启自动初始化，数据默认随容器重建清空（见[数据库 SDK](#数据库-sdk)）。
 
-apt 安装清单（`apt-list`）同样随仓库自带：只在 `packages.txt` 里一行写一个包名，容器启动时自动装上尚未安装的包（见 [apt 安装清单](#apt-安装清单)）。
+apt 安装清单（`apt-list`）同样随仓库自带：在 `packages.txt` 里维护第三方 apt 源与待安装包（支持版本锁定），容器启动时自动装上尚未安装的包（见 [apt 安装清单](#apt-安装清单)）。
 
 ## 目录结构
 
@@ -19,7 +19,7 @@ sdks/                          ← compose 挂载 → /opt/sdks
 ├── gradle/                    ← 同上；cache/gradle-home 即 GRADLE_USER_HOME
 ├── rust/                      ← 同上；sdk/rustup + sdk/cargo 即 RUSTUP/CARGO_HOME
 ├── apk-tools/                 ← 同上；bin/ 为统一 wrapper 目录
-├── apt-list/                  ← apt 安装清单：SDK.sh + packages.txt（一行一个包名）
+├── apt-list/                  ← apt 安装清单：SDK.sh + packages.txt（支持第三方源与版本锁定）
 ├── pg/                        ← 数据库 SDK：SDK.sh + healthcheck.sh 两个脚本
 ├── mysql/                     ← 同上
 ├── opengauss/                 ← 同上
@@ -79,16 +79,63 @@ log "my-sdk 就绪"
 
 ## apt 安装清单
 
-`apt-list` 只有一个需要维护的文件 `packages.txt`：一行一个包名（Debian 包名），`#` 之后是注释，空行忽略。容器每次启动时 `SDK.sh` 对照清单，把尚未安装的包用 apt 装进容器可写层；清单里没有未安装的包时不访问 apt 源。
+`apt-list` 只有一个需要维护的文件 `packages.txt`，采用分节文本格式（空行与 `#` 注释忽略）：
 
-```text
+- **`[repo:<名称>]`**（可选）：声明第三方 apt 源（公钥下载、指纹校验与仓库配置）。仅在存在待安装包时按需补齐公钥并写入 `/etc/apt/sources.list.d/<名称>.sources`（或 `.list`）；若 `/etc/apt` 下已手动配置同一 URI 或存在非本脚本托管的同名文件，保留现有配置不重复写入。
+- **`[packages]`**（可省略节头，未写节头时默认归属本节）：每行一个包：
+  - `<包名>`：未安装时安装最新版；已安装即跳过（不重装、不覆盖）。
+  - `<包名>=<版本号>`：锁定版本安装；已装同版本即跳过，安装后自动 `apt-mark hold` 防止误升级；修改清单版本号后重启容器自动切换。
+
+```ini
+[repo:vscode]
+key_url    = https://packages.microsoft.com/keys/microsoft.asc
+key_path   = /usr/share/keyrings/microsoft.gpg
+key_mode   = dearmor
+key_fpr    = BC528686B50D79E339D3721CEB3E94ADBE1229CF
+uri        = https://packages.microsoft.com/repos/code
+suites     = stable
+components = main
+arch       = $(arch)
+format     = sources
+
+[packages]
+code
 cowsay
 fonts-wqy-microhei   # 行内注释
 ```
 
+`[repo:<名称>]` 字段说明：`key_url`（公钥地址，必填）、`key_path`（公钥保存路径，必填）、`key_mode`（`raw` 默认原样保存 `.asc` / `dearmor` 转二进制 `.gpg`）、`key_fpr`（可选，40 位十六进制主指纹校验）、`uri`（仓库地址，必填）、`suites`（发行版代号，必填，支持 `$(codename)`）、`components`（组件，必填）、`arch`（可选，支持 `$(arch)`，默认当前架构）、`format`（`sources` 默认 deb822 / `list` 单行格式）。
+
 - **生效时机**：改完清单后重启容器；容器内手动执行是 `sudo bash /opt/sdks/apt-list/SDK.sh`。
-- **保留**：`docker restart` 保留，容器重建后下次启动自动重装。
-- **出错**：出现不合法的包名（含空格、大写、版本后缀等）时整份清单不执行，日志指出行号；仓库里找不到的包由 apt 报错。完整输出在 `/var/log/init/` 下 apt-list 的任务日志里。
+- **幂等与保留**：所有包均已安装且满足版本要求时，脚本立即退出，不访问网络、不动 `/etc/apt`、不重复安装覆盖用户配置。`docker restart` 保留已装软件包；容器重建后下次启动自动补齐公钥、源配置并重装。
+- **宿主机挂载 `/etc/apt` 时的注意**：若 compose 将宿主机目录挂到 `/etc/apt`，需确保其中保留镜像的基础系统源（如 `sources.list.d/debian.sources`），否则第三方 GUI 软件的 Debian 基础依赖无法解析；公钥位于 `/usr/share/keyrings/`，容器重建后由本脚本自动补齐。
+- **出错**：任意一行语法、包名、版本号、字段或指纹不合法时整份清单不执行并指出行号；安装日志全量落在 `/var/log/init/` 下 `apt-list` 的任务日志里。环境变量 `APT_NO_INSTALL_RECOMMENDS=1` 可跳过推荐包安装（默认跟随官方推荐行为安装）。
+
+### 内置 GUI 软件数据与策略文件清单
+
+仓库自带的 `sdks/apt-list/packages.txt` 默认声明了 **Claude Desktop**（锁定 `19.9903.1`）与 **VS Code**（`code`，不锁版本）。以下路径按需自行挂入 `docker-compose.yml`，未直接写入仓库默认 compose：
+
+#### 1. Claude Desktop
+
+| 类别 | 容器内路径 | 说明 |
+|---|---|---|
+| MDM 组织策略（Desktop） | `/etc/claude-desktop/managed-settings.json` | Claude Desktop Linux 托管策略文件（3P / 网关 / 组织策略）。**严格权限要求**：`/etc/claude-desktop` 目录（推荐 `0755`）与 `managed-settings.json` 文件（推荐 `0644`）均须为真实路径（非软链）、属主 `root:root` 且不可对组或其他用户可写，否则应用拒绝加载该文件并同时禁用本地配置（原因见 `main.log`） |
+| 组织策略（Claude Code） | `/etc/claude-code/managed-settings.json` | Claude Code 托管策略（Code 标签页与 CLI 共用）；托管 MCP 可选挂 `/etc/claude-code/managed-mcp.json` |
+| 标准版用户数据 | `/home/development/.config/Claude` | 标准模式配置（含 `claude_desktop_config.json`）、登录态、本地存储与日志（`logs/main.log`） |
+| 3P 模式用户数据 | `/home/development/.config/Claude-3p` | 3P 模式配置（`configLibrary/`）、会话、记忆、缓存与日志（`logs/`） |
+| 产物与定时任务输出 | `/home/development/Claude` | Live artifacts 与定时任务输出目录 |
+| Claude Code 共享数据 | `/home/development/.claude`、`/home/development/.claude.json` | Code 标签页与终端 CLI 共用的配置与会话记录（默认 compose 已挂载） |
+| 密钥环（可选） | `/home/development/.local/share/keyrings` | GNOME Keyring 保存登录凭据时持久化此目录 |
+
+#### 2. VS Code
+
+| 类别 | 容器内路径 | 说明 |
+|---|---|---|
+| 用户配置与状态 | `/home/development/.config/Code` | `User/settings.json`、`keybindings.json`、`snippets/`、`globalStorage/`、`workspaceStorage/` 与界面状态 |
+| 客户端扩展与启动参数 | `/home/development/.vscode` | 图形客户端安装的扩展（`extensions/`）与 `argv.json` |
+| 共享数据（可选） | `/home/development/.vscode-shared` | VS Code 跨配置共享目录 |
+| Remote-SSH 服务端 | `/home/development/.vscode-server` | 远程开发服务端数据（默认 compose 已挂载） |
+| 组织策略（可选） | `/etc/vscode/policy.json` | VS Code 1.106+ Linux JSON 托管策略文件 |
 
 ## 数据库 SDK
 
