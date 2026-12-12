@@ -1,0 +1,202 @@
+name: Cleanup GHCR Images
+
+# 定时清理 GitHub Container Registry (ghcr.io) 中超过保留天数的旧镜像版本。
+# 默认仅保留近 7 天的镜像，同时永久保护基础镜像与构建缓存标签，以及最新一个发行标签。
+on:
+  schedule:
+    # 每天北京时间 04:30 (UTC 20:30)
+    - cron: '30 20 * * *'
+  workflow_dispatch:
+    inputs:
+      retention_days:
+        description: '镜像保留天数（默认 7 天）'
+        required: false
+        default: '7'
+        type: string
+      dry_run:
+        description: '仅演练打印待删除版本，不执行实际删除'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: cleanup-ghcr
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    name: Prune expired GHCR versions
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+      contents: read
+
+    steps:
+      - name: Cleanup expired GHCR package versions
+        uses: actions/github-script@v8
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RETENTION_DAYS: ${{ inputs.retention_days || '7' }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+        with:
+          script: |
+            const retentionDays = Number.parseInt(process.env.RETENTION_DAYS, 10);
+            if (!Number.isInteger(retentionDays) || retentionDays < 1) {
+              throw new Error(`Invalid retention_days: ${process.env.RETENTION_DAYS}`);
+            }
+            const dryRun = process.env.DRY_RUN === 'true';
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const packageName = repo.toLowerCase();
+            const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+            const cutoffIso = new Date(cutoffMs).toISOString();
+
+            // 永久保护的关键标签：Base 层、构建缓存与 latest
+            const PROTECTED_TAGS = new Set([
+              'base',
+              'buildcache-base',
+              'buildcache-dynamic',
+              'latest',
+            ]);
+
+            const { data: repoInfo } = await github.rest.repos.get({ owner, repo });
+            const isOrg = repoInfo.owner.type === 'Organization';
+
+            core.info(`Package: ${owner}/${packageName} (org=${isOrg})`);
+            core.info(`Retention: ${retentionDays} day(s), cutoff=${cutoffIso}, dry_run=${dryRun}`);
+
+            // 拉取全部包版本
+            const versions = isOrg
+              ? await github.paginate(
+                  github.rest.packages.getAllPackageVersionsForPackageOwnedByOrg,
+                  { org: owner, package_type: 'container', package_name: packageName, per_page: 100 }
+                )
+              : await github.paginate(
+                  github.rest.packages.getAllPackageVersionsForPackageOwnedByUser,
+                  { username: owner, package_type: 'container', package_name: packageName, per_page: 100 }
+                );
+
+            core.info(`Total package versions found: ${versions.length}`);
+
+            // 找出最新一个发行标签（v*），即使超过保留天数也至少保留最新可用镜像
+            const releaseVersions = versions
+              .filter((v) => (v.metadata?.container?.tags || []).some((t) => /^v\d/.test(t)))
+              .sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at));
+            const latestReleaseId = releaseVersions.length > 0 ? releaseVersions[0].id : null;
+            if (latestReleaseId !== null) {
+              const latestTags = releaseVersions[0].metadata?.container?.tags || [];
+              core.info(`Protecting latest release version id=${latestReleaseId} tags=[${latestTags.join(', ')}]`);
+            }
+
+            // 第一轮：判定带标签版本中哪些需要保留
+            const keptTagged = [];
+            const expiredTagged = [];
+            const untagged = [];
+
+            for (const v of versions) {
+              const tags = v.metadata?.container?.tags || [];
+              const updatedMs = Date.parse(v.updated_at);
+              const isExpired = updatedMs < cutoffMs;
+
+              if (tags.length === 0) {
+                untagged.push(v);
+                continue;
+              }
+
+              const isProtected =
+                v.id === latestReleaseId ||
+                tags.some((t) => PROTECTED_TAGS.has(t));
+
+              if (isProtected || !isExpired) {
+                keptTagged.push(v);
+              } else {
+                expiredTagged.push(v);
+              }
+            }
+
+            // 查询 GHCR manifest，收集所有保留版本引用的子 manifest digest（如 OCI Image Index / attestation）
+            // 避免误删被保留镜像引用的 untagged 子清单
+            const referencedDigests = new Set();
+            const tokenRes = await fetch(
+              `https://ghcr.io/token?service=ghcr.io&scope=repository:${owner.toLowerCase()}/${packageName}:pull`,
+              {
+                headers: {
+                  Authorization: `Basic ${Buffer.from(`x-access-token:${process.env.GITHUB_TOKEN}`).toString('base64')}`,
+                },
+              }
+            );
+            if (!tokenRes.ok) {
+              throw new Error(`Failed to obtain GHCR registry token: HTTP ${tokenRes.status}`);
+            }
+            const { token: registryToken } = await tokenRes.json();
+
+            const manifestAccept = [
+              'application/vnd.oci.image.index.v1+json',
+              'application/vnd.docker.distribution.manifest.list.v2+json',
+              'application/vnd.oci.image.manifest.v1+json',
+              'application/vnd.docker.distribution.manifest.v2+json',
+            ].join(', ');
+
+            for (const v of keptTagged) {
+              if (!v.name || !v.name.startsWith('sha256:')) continue;
+              const mRes = await fetch(
+                `https://ghcr.io/v2/${owner.toLowerCase()}/${packageName}/manifests/${v.name}`,
+                {
+                  headers: {
+                    Authorization: `Bearer ${registryToken}`,
+                    Accept: manifestAccept,
+                  },
+                }
+              );
+              if (!mRes.ok) {
+                throw new Error(`Failed to inspect manifest ${v.name}: HTTP ${mRes.status}`);
+              }
+              const manifest = await mRes.json();
+              if (Array.isArray(manifest.manifests)) {
+                for (const child of manifest.manifests) {
+                  if (child.digest) referencedDigests.add(child.digest);
+                }
+              }
+            }
+
+            // 第二轮：筛选超过保留天数且未被任何保留版本引用的 untagged 版本
+            const expiredUntagged = untagged.filter((v) => {
+              const updatedMs = Date.parse(v.updated_at);
+              return updatedMs < cutoffMs && !referencedDigests.has(v.name);
+            });
+
+            const toDelete = [...expiredTagged, ...expiredUntagged];
+            core.info(
+              `Kept tagged: ${keptTagged.length}, Referenced child manifests: ${referencedDigests.size}, ` +
+              `To delete: ${toDelete.length} (tagged=${expiredTagged.length}, untagged=${expiredUntagged.length})`
+            );
+
+            let deletedCount = 0;
+            for (const v of toDelete) {
+              const tags = v.metadata?.container?.tags || [];
+              const label = tags.length > 0 ? `tags=[${tags.join(', ')}]` : 'untagged';
+              if (dryRun) {
+                core.info(`[DRY RUN] Would delete id=${v.id} digest=${v.name} ${label} updated_at=${v.updated_at}`);
+                continue;
+              }
+              if (isOrg) {
+                await github.rest.packages.deletePackageVersionForOrg({
+                  org: owner,
+                  package_type: 'container',
+                  package_name: packageName,
+                  package_version_id: v.id,
+                });
+              } else {
+                await github.rest.packages.deletePackageVersionForUser({
+                  username: owner,
+                  package_type: 'container',
+                  package_name: packageName,
+                  package_version_id: v.id,
+                });
+              }
+              core.info(`Deleted id=${v.id} digest=${v.name} ${label} updated_at=${v.updated_at}`);
+              deletedCount++;
+            }
+
+            core.info(dryRun ? `Dry run complete. ${toDelete.length} version(s) eligible for deletion.` : `Cleanup complete. Deleted ${deletedCount} version(s).`);
