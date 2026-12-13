@@ -112,8 +112,6 @@ services:
       # === X11 ===
       - /tmp/.X11-unix:/tmp/.X11-unix
       - ${XDG_RUNTIME_DIR}/dconf:/host-dconf:ro
-      # === apt ===
-      - ./app-config/apt:/etc/apt:rshared
 
     network_mode: host
     restart: unless-stopped

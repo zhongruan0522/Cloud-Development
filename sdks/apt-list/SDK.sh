@@ -249,6 +249,13 @@ if [ "${#to_install[@]}" -eq 0 ]; then
 fi
 
 # ==========================================
+# 前置自检：确认 /etc/apt 未被宿主机空目录挂载遮蔽
+# ==========================================
+if [ ! -d /etc/apt/apt.conf.d ]; then
+    fatal "/etc/apt/apt.conf.d 不存在，/etc/apt 已被宿主机空目录挂载遮蔽（缺少镜像自带的基础源与 apt 配置）；请移除 compose 中对整个 /etc/apt 的挂载并重建容器（第三方源由 packages.txt 的 [repo:<名称>] 自动托管）"
+fi
+
+# ==========================================
 # 按需准备第三方 apt 源（仅在存在待安装包时执行）
 # ==========================================
 HOST_ARCH="$(dpkg --print-architecture)"
@@ -396,21 +403,35 @@ if [ "${#repo_names[@]}" -gt 0 ]; then
     done
 fi
 
-# 检查是否存在基础系统源（常见陷阱：compose 将空目录挂载到了整个 /etc/apt）
+# 检查是否存在非本脚本托管的基础系统源（常见陷阱：compose 挂载覆盖了整个 /etc/apt）
+has_deb_entries() {
+    local f="$1"
+    case "${f}" in
+        *.sources)
+            grep -qE '^[[:space:]]*Types:[[:space:]]+([^#]*[[:space:]])?deb([[:space:]]|$)' "${f}" 2>/dev/null
+            ;;
+        *)
+            grep -qE '^[[:space:]]*deb[[:space:]]' "${f}" 2>/dev/null
+            ;;
+    esac
+}
+
 has_base_source=0
-if [ -f /etc/apt/sources.list ] && grep -qE '^[[:space:]]*deb[[:space:]]' /etc/apt/sources.list 2>/dev/null; then
+if [ -f /etc/apt/sources.list ] && has_deb_entries /etc/apt/sources.list; then
     has_base_source=1
 else
     for src in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
         [ -f "${src}" ] || continue
-        if [ -z "${managed_source_files[${src}]+x}" ]; then
+        is_managed_file "${src}" && continue
+        [ -n "${managed_source_files[${src}]+x}" ] && continue
+        if has_deb_entries "${src}"; then
             has_base_source=1
             break
         fi
     done
 fi
 if [ "${has_base_source}" = "0" ]; then
-    warn "未在 /etc/apt 中检测到 Debian 基础系统源；若 compose 挂载了 ./app-config/apt:/etc/apt，请确保其中包含基础源配置，否则依赖解析可能失败"
+    warn "未在 /etc/apt 中检测到 Debian 基础系统源；请勿将宿主机目录挂载到整个 /etc/apt（会遮蔽镜像自带的基础源与配置），否则依赖解析可能失败"
 fi
 
 # ==========================================
@@ -444,7 +465,7 @@ apt-get install "${install_args[@]}" "${to_install[@]}" || rc=$?
 drop_lists
 if [ "${rc}" != 0 ]; then
     if [ "${has_base_source}" = "0" ]; then
-        fatal "apt-get install 失败（${to_install[*]}）；且当前 /etc/apt 缺少基础系统源（请检查 compose 的 /etc/apt 挂载）"
+        fatal "apt-get install 失败（${to_install[*]}）；且当前 /etc/apt 缺少基础系统源（请确认 compose 未将宿主机目录挂载到整个 /etc/apt）"
     fi
     fatal "apt-get install 失败：${to_install[*]}（见上方输出）"
 fi

@@ -108,7 +108,7 @@ fonts-wqy-microhei   # 行内注释
 
 - **生效时机**：改完清单后重启容器；容器内手动执行是 `sudo bash /opt/sdks/apt-list/SDK.sh`。
 - **幂等与保留**：所有包均已安装且满足版本要求时，脚本立即退出，不访问网络、不动 `/etc/apt`、不重复安装覆盖用户配置。`docker restart` 保留已装软件包；容器重建后下次启动自动补齐公钥、源配置并重装。
-- **宿主机挂载 `/etc/apt` 时的注意**：若 compose 将宿主机目录挂到 `/etc/apt`，需确保其中保留镜像的基础系统源（如 `sources.list.d/debian.sources`），否则第三方 GUI 软件的 Debian 基础依赖无法解析；公钥位于 `/usr/share/keyrings/`，容器重建后由本脚本自动补齐。
+- **勿整目录挂载 `/etc/apt`**：不要将宿主机目录直接挂载到整个 `/etc/apt`（会遮蔽镜像自带的 `sources.list.d/debian.sources`、`apt.conf.d/`、`keyrings/` 与 `trusted.gpg.d/`，导致系统基础依赖无法解析）；第三方源已由 `packages.txt` 的 `[repo:<名称>]` 自动托管，如需覆盖单个系统源或 apt 选项，仅挂载具体文件（如 `/etc/apt/sources.list.d/debian.sources` 或 `/etc/apt/apt.conf.d/99custom`）。
 - **出错**：任意一行语法、包名、版本号、字段或指纹不合法时整份清单不执行并指出行号；安装日志全量落在 `/var/log/init/` 下 `apt-list` 的任务日志里。环境变量 `APT_NO_INSTALL_RECOMMENDS=1` 可跳过推荐包安装（默认跟随官方推荐行为安装）。
 
 ### 内置 GUI 软件数据与策略文件清单
