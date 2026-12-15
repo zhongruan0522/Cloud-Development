@@ -19,7 +19,7 @@ sdks/                          ← compose 挂载 → /opt/sdks
 ├── gradle/                    ← 同上；cache/gradle-home 即 GRADLE_USER_HOME
 ├── rust/                      ← 同上；sdk/rustup + sdk/cargo 即 RUSTUP/CARGO_HOME
 ├── apk-tools/                 ← 同上；bin/ 为统一 wrapper 目录
-├── apt-list/                  ← apt 安装清单：SDK.sh + packages.txt（支持第三方源与版本锁定）
+├── apt-list/                  ← apt 安装清单：SDK.sh + packages.txt（支持第三方源与版本锁定）；cache/ 为安装包缓存
 ├── pg/                        ← 数据库 SDK：SDK.sh + healthcheck.sh 两个脚本
 ├── mysql/                     ← 同上
 ├── opengauss/                 ← 同上
@@ -108,6 +108,14 @@ fonts-wqy-microhei   # 行内注释
 
 - **生效时机**：改完清单后重启容器；容器内手动执行是 `sudo bash /opt/sdks/apt-list/SDK.sh`。
 - **幂等与保留**：所有包均已安装且满足版本要求时，脚本立即退出，不访问网络、不动 `/etc/apt`、不重复安装覆盖用户配置。`docker restart` 保留已装软件包；容器重建后下次启动自动补齐公钥、源配置并重装。
+- **安装包缓存**：安装时下载的 `.deb` 留在 `sdks/apt-list/cache/archives/`（已加入 `.gitignore`，随挂载卷跨容器重建保留）。容器重建后的重装里，版本相同的包直接取缓存，不再重新下载（apt 索引仍需联网刷新）。清单里不锁版本的包安装成功后只保留当前版本的安装包：上游发新版后，下一次安装下载新版并清掉旧版安装包，之后的重建继续取用缓存；锁版本的包保留缓存过的各版本，切回旧版本时不必重新下载。清空缓存即删除该目录，下次有包要装时自动重建。
+- **为已装的包补齐缓存**：缓存是空的时（例如刚启用、或删过缓存），容器重建后的首次安装仍会下载一遍并留下安装包，之后的重建才取用缓存。要让下一次重建直接取用，在容器里手动预热一次，只下载不安装：
+
+  ```bash
+  sudo bash /opt/sdks/apt-list/SDK.sh --warm-cache
+  ```
+
+  清单里的包按锁定版本下载（未锁版本的取仓库当前最新版），已安装的包不会被重装或改动。容器启动时的自动执行不带这个参数，已满足时照旧不联网。
 - **勿整目录挂载 `/etc/apt`**：把宿主机目录挂到整个 `/etc/apt` 会遮蔽镜像自带的 `sources.list.d/debian.sources`、`apt.conf.d/`、`keyrings/` 与 `trusted.gpg.d/`，清单里的包因基础依赖无法解析而装不上；挂载目录为空时，脚本检测到 `/etc/apt/apt.conf.d` 缺失即以 FATAL 退出。`/etc/apt` 无需持久化：第三方源配置由本脚本写入，公钥落在 `/usr/share/keyrings/`，容器重建后自动补齐并重装。
 - **出错**：任意一行语法、包名、版本号、字段或指纹不合法时整份清单不执行并指出行号；安装日志全量落在 `/var/log/init/` 下 `apt-list` 的任务日志里。环境变量 `APT_NO_INSTALL_RECOMMENDS=1` 可跳过推荐包安装（默认跟随官方推荐行为安装）。
 

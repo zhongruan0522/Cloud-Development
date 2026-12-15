@@ -10,6 +10,11 @@
 # 本脚本每次容器启动时对照清单，仅安装尚未安装（或锁版本不一致）的包到容器
 # 可写层（docker restart 保留且秒过；容器重建后下次启动自动补齐源并重装）。
 # 清单里所有包都已满足时不访问网络也不修改 /etc/apt。
+#
+# 安装包缓存是同目录的 cache/archives/（随挂载卷跨容器重建保留）：安装时下载的
+# .deb 留在这里，容器重建后重装直接取用。清单里不锁版本的包只保留当前版本的
+# 安装包；锁版本的包保留缓存过的各版本，切回旧版本不必重新下载。
+# 手动执行 `bash SDK.sh --warm-cache` 只下载不安装，为清单里的包补齐缓存。
 # 任一行校验不合法则整份清单不执行并指出行号。
 # 契约详见 sdks/README.md。
 # ==========================================
@@ -18,6 +23,7 @@ set -euo pipefail
 SDK_NAME="apt-list"
 SDK_DIR="${SDK_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
 LIST_FILE="${SDK_DIR}/packages.txt"
+DEB_CACHE_DIR="${SDK_DIR}/cache/archives"
 MANAGED_MARKER="# Managed by sdks/apt-list"
 
 log()   { echo "==> [${SDK_NAME}] $*"; }
@@ -25,6 +31,18 @@ warn()  { echo "==> [${SDK_NAME}] WARNING: $*" >&2; }
 fatal() { echo "==> [${SDK_NAME}] FATAL: $*" >&2; exit 1; }
 
 [ -f "${LIST_FILE}" ] || fatal "未找到清单 ${LIST_FILE}"
+
+# 手动执行时的可选参数：--warm-cache 只下载不安装，把清单里的包按锁定版本（未锁版本
+# 取仓库当前最新版）下载进安装包缓存，供容器重建后的首次安装取用
+WARM_CACHE=0
+case "${1:-}" in
+    "") ;;
+    --warm-cache) WARM_CACHE=1 ;;
+    *) fatal "未知参数：$1（仅支持 --warm-cache）" ;;
+esac
+
+# 安装包缓存目录的属主：entrypoint 注入 SDK_OWNER；手动经 sudo 执行时取发起 sudo 的账号
+CACHE_OWNER="${SDK_OWNER:-${SUDO_USER:-}}"
 
 trim() {
     local s="$1"
@@ -218,6 +236,11 @@ need_downgrade=0
 for i in "${!pkg_names[@]}"; do
     pkg="${pkg_names[${i}]}"
     ver="${pkg_versions[${i}]}"
+    # 预热缓存：清单里的包全部进入下载列表（已装的包由 --reinstall 触发下载）
+    if [ "${WARM_CACHE}" = "1" ]; then
+        to_install+=("${pkg}${ver:+=${ver}}")
+        continue
+    fi
     status=""
     installed_ver=""
     if out="$(dpkg-query -W -f='${db:Status-Status}\t${Version}\n' "${pkg}" 2>/dev/null)"; then
@@ -434,10 +457,58 @@ if [ "${has_base_source}" = "0" ]; then
     warn "未在 /etc/apt 中检测到 Debian 基础系统源；请勿将宿主机目录挂载到整个 /etc/apt（会遮蔽镜像自带的基础源与配置），否则依赖解析可能失败"
 fi
 
+# 安装成功后收尾安装包缓存：
+#   - 清掉未下完的残片（partial）；
+#   - 清单里不锁版本的包只保留当前安装版本的安装包。当前版本的包一定在缓存里，
+#     不在说明文件名规则与实际不符，此时不动这个包的缓存；锁版本的包不清理，
+#     保留缓存过的各版本；
+#   - 目录归主账号，便于在宿主机上查看与清理；挂载的文件系统不支持改属主时保留
+#     root 属主并给出 WARNING，缓存照常可用。
+finish_deb_cache() {
+    local pkg ver arch keep removed
+    rm -rf "${DEB_CACHE_DIR}/partial"
+    if [ "${WARM_CACHE}" = "0" ]; then
+        for i in "${!pkg_names[@]}"; do
+            [ -z "${pkg_versions[${i}]}" ] || continue
+            pkg="${pkg_names[${i}]}"
+            ver="$(dpkg-query -W -f='${Version}' "${pkg}" 2>/dev/null || true)"
+            arch="$(dpkg-query -W -f='${Architecture}' "${pkg}" 2>/dev/null || true)"
+            [ -n "${ver}" ] && [ -n "${arch}" ] || continue
+            keep="${pkg}_${ver#*:}_${arch}.deb"
+            [ -f "${DEB_CACHE_DIR}/${keep}" ] || continue
+            while IFS= read -r removed; do
+                [ -n "${removed}" ] || continue
+                rm -f "${removed}"
+                log "清理旧版本安装包：${removed##*/}"
+            done < <(find "${DEB_CACHE_DIR}" -maxdepth 1 -type f -name "${pkg}_*.deb" ! -name "${keep}")
+        done
+    fi
+    if [ "$(id -u)" = "0" ] && [ -n "${CACHE_OWNER}" ] && [ "${CACHE_OWNER}" != "root" ]; then
+        chown -R "${CACHE_OWNER}" "${SDK_DIR}/cache" 2>/dev/null \
+            || warn "安装包缓存 ${SDK_DIR}/cache 的属主未能交给 ${CACHE_OWNER}（挂载的文件系统不支持改属主）"
+    fi
+}
+
 # ==========================================
 # 执行安装
 # ==========================================
-log "安装 ${#to_install[@]} 个包：${to_install[*]}"
+# 安装包缓存落在挂载卷的 cache/archives/：镜像自带的 docker-clean 钩子只清
+# /var/cache/apt/archives，把 apt 的归档目录指到这里，下载的 .deb 就会留下来。
+# partial 目录按 Debian 惯例归 _apt 所有，下载仍以 _apt 身份落盘；挂载的文件系统
+# 不支持改属主时保持 root 所有，apt 会改为以 root 身份下载并在输出里给出 W: 提示。
+mkdir -p "${DEB_CACHE_DIR}"
+if getent passwd _apt >/dev/null 2>&1; then
+    install -d -o _apt -g root -m 0700 "${DEB_CACHE_DIR}/partial" 2>/dev/null || mkdir -p "${DEB_CACHE_DIR}/partial"
+else
+    mkdir -p "${DEB_CACHE_DIR}/partial"
+fi
+apt_cache_args=(-o "Dir::Cache::Archives=${DEB_CACHE_DIR}")
+
+if [ "${WARM_CACHE}" = "1" ]; then
+    log "预热安装包缓存：下载 ${#to_install[@]} 个包（不安装）→ ${DEB_CACHE_DIR}"
+else
+    log "安装 ${#to_install[@]} 个包：${to_install[*]}（安装包缓存：${DEB_CACHE_DIR}）"
+fi
 export DEBIAN_FRONTEND=noninteractive
 
 if [ "${#unhold_pkgs[@]}" -gt 0 ]; then
@@ -446,7 +517,7 @@ fi
 
 # 源列表只服务于本次安装，成败都清掉，不在可写层里留下几十 MB 的索引。
 drop_lists() { rm -rf /var/lib/apt/lists/*; }
-apt-get update || { drop_lists; fatal "apt-get update 失败（见上方输出）"; }
+apt-get update "${apt_cache_args[@]}" || { drop_lists; fatal "apt-get update 失败（见上方输出）"; }
 
 install_args=(
     -y
@@ -456,18 +527,28 @@ install_args=(
 if [ "${APT_NO_INSTALL_RECOMMENDS:-0}" = "1" ]; then
     install_args+=(--no-install-recommends)
 fi
-if [ "${need_downgrade}" = "1" ]; then
+if [ "${need_downgrade}" = "1" ] || [ "${WARM_CACHE}" = "1" ]; then
     install_args+=(--allow-downgrades)
+fi
+if [ "${WARM_CACHE}" = "1" ]; then
+    # 已装的包显式重装才会下载；清单里锁定的包处于 hold 状态，一并放行
+    install_args+=(--download-only --reinstall --allow-change-held-packages)
 fi
 
 rc=0
-apt-get install "${install_args[@]}" "${to_install[@]}" || rc=$?
+apt-get install "${apt_cache_args[@]}" "${install_args[@]}" "${to_install[@]}" || rc=$?
 drop_lists
 if [ "${rc}" != 0 ]; then
     if [ "${has_base_source}" = "0" ]; then
         fatal "apt-get install 失败（${to_install[*]}）；且当前 /etc/apt 缺少基础系统源（请确认 compose 未将宿主机目录挂载到整个 /etc/apt）"
     fi
     fatal "apt-get install 失败：${to_install[*]}（见上方输出）"
+fi
+
+finish_deb_cache
+if [ "${WARM_CACHE}" = "1" ]; then
+    log "安装包缓存已就绪：${DEB_CACHE_DIR}"
+    exit 0
 fi
 
 if [ "${#hold_pkgs[@]}" -gt 0 ]; then

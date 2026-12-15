@@ -12,7 +12,7 @@
 
 内置数据库（PostgreSQL / MySQL / openGauss / KingbaseES / DM8）与 Redis 走同一机制：二进制在 Base 层，部署脚本在 `sdks/` 下，目录在即启用、首启自动初始化，数据默认落容器可写层（容器重建即清空，`docker restart` 保留）。
 
-apt 安装清单（`sdks/apt-list/`）只需维护一个 `packages.txt`：支持声明第三方 apt 源、普通包名与版本锁定（默认包含 Claude Desktop 与 VS Code，数据与 MDM 文件清单见 `sdks/README.md`），容器启动时按需安装且已安装包自动跳过。
+apt 安装清单（`sdks/apt-list/`）只需维护一个 `packages.txt`：支持声明第三方 apt 源、普通包名与版本锁定（默认包含 Claude Desktop 与 VS Code，数据与 MDM 文件清单见 `sdks/README.md`），容器启动时按需安装且已安装包自动跳过；安装包缓存在 `sdks/apt-list/cache/`，容器重建后重装不再重新下载。
 
 - 官方模板（`sdks/flutter|android|gradle|rust|apk-tools/SDK.sh`、六个数据库目录与 apt 安装清单）随仓库自带，clone 即用；
 - 只需要其中几个 → compose `environment:` 设 `ENABLE_<目录名大写>=0`；版本覆盖（`FLUTTER_VERSION` 等）同样加进 `environment:`；
