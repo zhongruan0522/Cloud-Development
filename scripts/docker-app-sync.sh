@@ -12,6 +12,10 @@
 #   - 主账号家目录（<家目录>/.local/share/applications）：全部纳入扫描；
 #   - NoDisplay=true、Hidden=true、Terminal=true 与非 Application 条目一律跳过。
 # 传入 --all 可同时包含镜像预装的可见 GUI 应用。
+#
+# 按应用追加启动参数、环境变量与启动前命令的设置写在启动清单里（默认为脚本同目录
+# 的 docker-app-sync.conf），格式见该文件头部；清单、容器与启动前命令引用的文件
+# 都校验通过后才开始改动宿主机上已有的菜单项。
 # ==========================================
 set -euo pipefail
 
@@ -25,7 +29,9 @@ usage() {
   -u, --user <账号>       容器内启动应用使用的账号（默认自动探测 development）
       --display <显示>    X11 DISPLAY 值（默认依次取容器环境 DISPLAY、宿主机 DISPLAY、:0）
       --all               包含镜像预装的可见 GUI 应用（默认仅同步用户安装的应用）
-      --clean             清理该容器在宿主机生成的 .desktop、图标与 GNOME 应用文件夹
+  -c, --conf <文件>       启动清单：按应用追加启动参数、环境变量与启动前命令
+                         （默认：脚本同目录的 docker-app-sync.conf）
+      --clean             清理该容器在宿主机生成的 .desktop、启动器脚本、图标与 GNOME 应用文件夹
   -h, --help              显示此帮助并退出
 EOF
 }
@@ -33,6 +39,7 @@ EOF
 CNAME=""
 TARGET_USER=""
 TARGET_DISPLAY=""
+CONF_FILE=""
 INCLUDE_ALL=0
 CLEAN_ONLY=0
 
@@ -51,6 +58,11 @@ while [ "$#" -gt 0 ]; do
         --all)
             INCLUDE_ALL=1
             shift
+            ;;
+        -c|--conf)
+            [ "$#" -ge 2 ] || { echo "FATAL: $1 需要指定清单文件" >&2; exit 1; }
+            CONF_FILE="$2"
+            shift 2
             ;;
         --clean)
             CLEAN_ONLY=1
@@ -86,8 +98,11 @@ SAFE_CNAME="${SAFE_CNAME#_}"
 SAFE_CNAME="${SAFE_CNAME%_}"
 [ -n "${SAFE_CNAME}" ] || { echo "FATAL: 无法从容器名生成合法标识符：${CNAME}" >&2; exit 1; }
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOST_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/docker-${SAFE_CNAME}"
+LAUNCHER_DIR="${HOME}/.local/share/docker-app-sync/${SAFE_CNAME}"
+LOG_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/docker-app-sync"
 FOLDER_ID="docker-${SAFE_CNAME}"
 CAT_ID="X-Docker-${SAFE_CNAME}"
 
@@ -167,7 +182,8 @@ cleanup_host_entries() {
     if [ -d "${HOST_DIR}" ]; then
         find "${HOST_DIR}" -maxdepth 1 -type f -name "docker-${SAFE_CNAME}-*.desktop" -delete
     fi
-    rm -rf "${ICON_DIR}"
+    rm -rf "${ICON_DIR}" "${LAUNCHER_DIR}"
+    rmdir "${LAUNCHER_DIR%/*}" 2>/dev/null || true
 }
 
 if [ "${CLEAN_ONLY}" = "1" ]; then
@@ -176,7 +192,7 @@ if [ "${CLEAN_ONLY}" = "1" ]; then
     if command -v update-desktop-database >/dev/null 2>&1 && [ -d "${HOST_DIR}" ]; then
         update-desktop-database "${HOST_DIR}" 2>/dev/null || true
     fi
-    echo "已清理容器 ${CNAME} 在宿主机同步的应用菜单项与图标。"
+    echo "已清理容器 ${CNAME} 在宿主机同步的应用菜单项、启动器脚本与图标。"
     exit 0
 fi
 
@@ -237,6 +253,123 @@ if docker exec "${CNAME}" test -d /workspace 2>/dev/null; then
 else
     RUN_WORKDIR="${RUN_HOME}"
 fi
+
+# ==========================================
+# 解析启动清单：按应用追加启动参数、环境变量与启动前命令
+# ==========================================
+CONF_FILE="${CONF_FILE:-${SCRIPT_DIR}/docker-app-sync.conf}"
+[ -f "${CONF_FILE}" ] || { echo "FATAL: 未找到启动清单：${CONF_FILE}" >&2; exit 1; }
+
+conf_sections=()
+declare -A conf_head_line=() conf_args=() conf_env=() conf_before=() conf_before_line=() conf_when=()
+
+trim() {
+    local s="$1"
+    s="${s#"${s%%[![:space:]]*}"}"
+    s="${s%"${s##*[![:space:]]}"}"
+    printf '%s' "${s}"
+}
+
+conf_fatal() {
+    echo "FATAL: 启动清单 ${CONF_FILE} 第 ${conf_lineno} 行：$*" >&2
+    exit 1
+}
+
+# conf_list <数组名> <换行分隔的多行文本>：把清单里累积的多行值拆成数组，空行忽略
+conf_list() {
+    local -n _target="$1"
+    local _item
+    _target=()
+    while IFS= read -r _item; do
+        [ -n "${_item}" ] || continue
+        _target+=("${_item}")
+    done <<< "${2}"
+}
+
+conf_lineno=0
+conf_section=""
+while IFS= read -r conf_raw || [ -n "${conf_raw}" ]; do
+    conf_lineno=$((conf_lineno + 1))
+    conf_line="${conf_raw%$'\r'}"
+    conf_trimmed="$(trim "${conf_line}")"
+    [ -n "${conf_trimmed}" ] || continue
+    [[ "${conf_trimmed}" == '#'* ]] && continue
+
+    if [[ "${conf_trimmed}" == \[* ]]; then
+        if [[ ! "${conf_trimmed}" =~ ^\[([A-Za-z0-9][A-Za-z0-9._-]*)\]$ ]]; then
+            conf_fatal "节头不合法：${conf_trimmed}（应写成 [应用ID]；应用 ID 即容器内 .desktop 的文件名去掉 .desktop，仅含字母、数字及 . _ -）"
+        fi
+        conf_section="${BASH_REMATCH[1]}"
+        [ -z "${conf_head_line[${conf_section}]+x}" ] || conf_fatal "重复定义节 [${conf_section}]"
+        conf_head_line["${conf_section}"]="${conf_lineno}"
+        conf_sections+=("${conf_section}")
+        continue
+    fi
+    [ -n "${conf_section}" ] || conf_fatal "设置须写在 [应用ID] 节内：${conf_trimmed}"
+
+    conf_key="$(trim "${conf_trimmed%%=*}")"
+    conf_val=""
+    if [[ "${conf_trimmed}" == *=* ]]; then
+        conf_val="$(trim "${conf_trimmed#*=}")"
+    fi
+    case "${conf_key}" in
+        args)
+            [ -z "${conf_args[${conf_section}]+x}" ] || conf_fatal "节 [${conf_section}] 的 args 只能写一行"
+            [ -n "${conf_val}" ] || conf_fatal "args 的值不能为空"
+            conf_args["${conf_section}"]="${conf_val}"
+            ;;
+        env)
+            [[ "${conf_val}" =~ ^[A-Za-z_][A-Za-z0-9_]*=.+$ ]] || conf_fatal "env 须写成 KEY=VALUE（变量名仅含字母、数字与下划线）：${conf_trimmed}"
+            conf_env["${conf_section}"]="${conf_env[${conf_section}]:-}"$'\n'"${conf_val}"
+            ;;
+        before)
+            [ -n "${conf_val}" ] || conf_fatal "before 的值不能为空"
+            conf_before["${conf_section}"]="${conf_before[${conf_section}]:-}"$'\n'"${conf_val}"
+            conf_before_line["${conf_section}"]="${conf_before_line[${conf_section}]:-}"$'\n'"${conf_lineno}"
+            ;;
+        when)
+            [ -z "${conf_when[${conf_section}]+x}" ] || conf_fatal "节 [${conf_section}] 的 when 只能写一行"
+            [ -n "${conf_val}" ] || conf_fatal "when 的值不能为空"
+            conf_when["${conf_section}"]="${conf_val}"
+            ;;
+        *)
+            conf_fatal "节 [${conf_section}] 含未知键名：${conf_key}（仅支持 args、env、before、when）"
+            ;;
+    esac
+done < "${CONF_FILE}"
+
+has_before=0
+for conf_section in "${conf_sections[@]}"; do
+    conf_list _befores "${conf_before[${conf_section}]:-}"
+    if [ "${#_befores[@]}" -gt 0 ]; then
+        has_before=1
+    elif [ -n "${conf_when[${conf_section}]+x}" ]; then
+        echo "FATAL: 启动清单 ${CONF_FILE} 第 ${conf_head_line[${conf_section}]} 行的节 [${conf_section}] 写了 when 却没有 before" >&2
+        exit 1
+    fi
+done
+if [ "${has_before}" = "1" ] && ! command -v flock >/dev/null 2>&1; then
+    echo "FATAL: 宿主机缺少 flock（util-linux），无法串行执行启动前命令" >&2
+    exit 1
+fi
+
+# 写成单个文件路径的启动前命令，同步时即确认它在容器内存在且可执行
+for conf_section in "${conf_sections[@]}"; do
+    conf_list _befores "${conf_before[${conf_section}]:-}"
+    conf_list _before_lines "${conf_before_line[${conf_section}]:-}"
+    for i in "${!_befores[@]}"; do
+        if [[ "${_befores[$i]}" =~ ^/[A-Za-z0-9._/+-]+$ ]]; then
+            if ! docker exec "${CNAME}" test -f "${_befores[$i]}" 2>/dev/null; then
+                echo "FATAL: 启动清单 ${CONF_FILE} 第 ${_before_lines[$i]} 行：容器 ${CNAME} 内不存在 ${_befores[$i]}" >&2
+                exit 1
+            fi
+            if ! docker exec "${CNAME}" test -x "${_befores[$i]}" 2>/dev/null; then
+                echo "FATAL: 启动清单 ${CONF_FILE} 第 ${_before_lines[$i]} 行：容器 ${CNAME} 内的 ${_befores[$i]} 不可执行（需要执行权限，或改写成 bash <脚本路径>）" >&2
+                exit 1
+            fi
+        fi
+    done
+done
 
 # ==========================================
 # 收集待同步的 .desktop 列表
@@ -398,12 +531,97 @@ resolve_container_icon() {
     ' || true
 }
 
+# 生成 bash 字符串字面量（双引号形式，非 ASCII 字符保持可读）
+bash_literal() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//\$/\\\$}"
+    s="${s//\`/\\\`}"
+    printf '"%s"' "${s}"
+}
+
+# 输出启动器脚本：先在容器内执行启动前命令，全部通过再启动应用。
+# 取当前应用的 safe_id、d_name、run_args、launch_befores、launch_when。
+emit_launcher() {
+    local a
+    printf '#!/usr/bin/env bash\n'
+    printf '# docker-app-sync.sh 生成：容器 %s 的应用 %s（%s）。重新同步即覆盖本文件。\n' "${CNAME}" "${safe_id}" "${d_name}"
+    cat <<'LAUNCHER'
+# 先在容器内执行启动前命令，全部通过再启动应用；任一条失败即中止本次启动并提示。
+set -euo pipefail
+
+LAUNCHER
+    printf 'app=%s\n' "$(bash_literal "${d_name} (${CNAME})")"
+    printf 'log=%s\n' "$(bash_literal "${LOG_DIR}/${SAFE_CNAME}-${safe_id}.log")"
+    printf 'when_cmd=%s\n' "$(bash_literal "${launch_when}")"
+    printf 'exec_args=(\n'
+    for a in "${run_args[@]}"; do
+        printf '    %q\n' "${a}"
+    done
+    printf ')\nbefore_cmds=(\n'
+    for a in "${launch_befores[@]}"; do
+        printf '    %q\n' "${a}"
+    done
+    printf ')\n\n'
+    cat <<'LAUNCHER'
+mkdir -p "$(dirname "${log}")"
+
+# 同一应用的启动串行执行：上一次的启动前命令未结束时，这一次等它结束
+exec 9>"${log}.lock"
+flock 9
+
+# in_container <类别> <命令>：以应用账号在容器内执行命令，输出追加到日志；返回命令的退出码
+in_container() {
+    local out rc=0
+    out="$(docker exec "${exec_args[@]}" bash -c "${2}" 2>&1)" || rc=$?
+    {
+        printf '===== %s %s =====\n' "$(date '+%Y-%m-%d %H:%M:%S')" "${1}"
+        printf '%s\n' "${2}"
+        [ -z "${out}" ] || printf '%s\n' "${out}"
+        printf '退出码：%s\n\n' "${rc}"
+    } >>"${log}"
+    return "${rc}"
+}
+
+# abort <原因>：中止本次启动；原因写标准错误，宿主机装有 notify-send 时同时弹出桌面提示
+abort() {
+    echo "${app} 未启动：$1；完整输出见 ${log}" >&2
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical -a "${app}" "${app} 未启动" "$1。完整输出见 ${log}"
+    fi
+    exit 1
+}
+
+skip_before=0
+if [ -n "${when_cmd}" ]; then
+    rc=0
+    in_container "执行条件" "${when_cmd}" || rc=$?
+    case "${rc}" in
+        0) ;;
+        1) skip_before=1 ;;
+        *) abort "启动前命令的执行条件出错（退出码 ${rc}）" ;;
+    esac
+fi
+
+if [ "${skip_before}" = "0" ]; then
+    for cmd in "${before_cmds[@]}"; do
+        in_container "启动前命令" "${cmd}" || abort "启动前命令失败（退出码 $?）：${cmd}"
+    done
+fi
+
+exec docker exec -d "${exec_args[@]}" "$@"
+LAUNCHER
+}
+
 mkdir -p "${HOST_DIR}" "${ICON_DIR}"
 cleanup_host_entries
 mkdir -p "${ICON_DIR}"
 
 count=0
 skipped=0
+customized_count=0
+declare -A conf_used=()
 
 for entry in "${desktop_entries[@]}"; do
     content="$(docker exec "${CNAME}" cat "${entry}" 2>/dev/null || true)"
@@ -474,6 +692,18 @@ for entry in "${desktop_entries[@]}"; do
     safe_id="${safe_id%_}"
     [ -n "${safe_id}" ] || safe_id="app_${count}"
 
+    # 启动清单按应用 ID（.desktop 文件名去掉 .desktop）匹配
+    customized=0 launch_args="" launch_when=""
+    launch_envs=() launch_befores=()
+    if [ -n "${conf_head_line[${base_name}]+x}" ]; then
+        customized=1
+        conf_used["${base_name}"]=1
+        launch_args="${conf_args[${base_name}]:-}"
+        launch_when="${conf_when[${base_name}]:-}"
+        conf_list launch_envs "${conf_env[${base_name}]:-}"
+        conf_list launch_befores "${conf_before[${base_name}]:-}"
+    fi
+
     new_icon="application-x-executable"
     icon_path="$(resolve_container_icon "${d_icon}")"
     if [ -n "${icon_path}" ]; then
@@ -491,14 +721,27 @@ for entry in "${desktop_entries[@]}"; do
         fi
     fi
 
-    exec_prefix="docker exec -d"
-    exec_prefix+=" -u $(desktop_quote_arg "${RUN_USER}")"
-    exec_prefix+=" -e $(desktop_quote_arg "HOME=${RUN_HOME}")"
-    exec_prefix+=" -e $(desktop_quote_arg "USER=${RUN_USER}")"
-    exec_prefix+=" -e $(desktop_quote_arg "LOGNAME=${RUN_USER}")"
-    exec_prefix+=" -e $(desktop_quote_arg "DISPLAY=${EFFECTIVE_DISPLAY}")"
-    exec_prefix+=" -w $(desktop_quote_arg "${RUN_WORKDIR}")"
-    exec_prefix+=" $(desktop_quote_arg "${CNAME}")"
+    # docker exec 的公共参数：账号、环境变量、工作目录与容器名（清单里的环境变量排在 DISPLAY 之前）
+    run_args=(-u "${RUN_USER}" -e "HOME=${RUN_HOME}" -e "USER=${RUN_USER}" -e "LOGNAME=${RUN_USER}")
+    for kv in "${launch_envs[@]}"; do
+        run_args+=(-e "${kv}")
+    done
+    run_args+=(-e "DISPLAY=${EFFECTIVE_DISPLAY}" -w "${RUN_WORKDIR}" "${CNAME}")
+
+    exec_tail="${cleaned_exec}${launch_args:+ ${launch_args}}"
+    if [ "${#launch_befores[@]}" -gt 0 ]; then
+        launcher="${LAUNCHER_DIR}/${safe_id}.sh"
+        mkdir -p "${LAUNCHER_DIR}"
+        emit_launcher > "${launcher}"
+        chmod 0755 "${launcher}"
+        exec_line="${launcher} ${exec_tail}"
+    else
+        exec_line="docker exec -d"
+        for a in "${run_args[@]}"; do
+            exec_line+=" $(desktop_quote_arg "${a}")"
+        done
+        exec_line+=" ${exec_tail}"
+    fi
 
     out_desktop="${HOST_DIR}/docker-${SAFE_CNAME}-${safe_id}.desktop"
     {
@@ -508,7 +751,7 @@ for entry in "${desktop_entries[@]}"; do
         echo "Name=${d_name} (${CNAME})"
         [ -n "${d_generic}" ] && echo "GenericName=${d_generic}"
         [ -n "${d_comment}" ] && echo "Comment=${d_comment}"
-        echo "Exec=${exec_prefix} ${cleaned_exec}"
+        echo "Exec=${exec_line}"
         echo "Icon=${new_icon}"
         echo "Terminal=false"
         [ -n "${d_wmclass}" ] && echo "StartupWMClass=${d_wmclass}"
@@ -516,12 +759,31 @@ for entry in "${desktop_entries[@]}"; do
     } > "${out_desktop}"
     chmod 0644 "${out_desktop}"
 
-    echo "  + ${d_name} ← ${entry}"
+    custom_note=""
+    if [ "${customized}" = "1" ]; then
+        tags=()
+        [ -n "${launch_args}" ] && tags+=("追加参数")
+        [ "${#launch_envs[@]}" -gt 0 ] && tags+=("注入环境变量")
+        [ "${#launch_befores[@]}" -gt 0 ] && tags+=("启动前命令")
+        if [ "${#tags[@]}" -gt 0 ]; then
+            custom_note="（启动清单：$(IFS='、'; echo "${tags[*]}")）"
+        fi
+        customized_count=$((customized_count + 1))
+    fi
+    echo "  + ${d_name} ← ${entry}${custom_note}"
     count=$((count + 1))
 done
 
+unused=()
+for conf_section in "${conf_sections[@]}"; do
+    [ -n "${conf_used[${conf_section}]+x}" ] || unused+=("[${conf_section}]")
+done
+if [ "${#unused[@]}" -gt 0 ]; then
+    echo "提示：启动清单里 ${unused[*]} 没有匹配到本次同步的应用（节名须是容器内 .desktop 的文件名去掉 .desktop）。"
+fi
+
 if [ "${count}" -eq 0 ]; then
-    rm -rf "${ICON_DIR}"
+    rm -rf "${ICON_DIR}" "${LAUNCHER_DIR}"
     dconf_unregister_folder
 else
     dconf_register_folder
@@ -532,6 +794,9 @@ if command -v update-desktop-database >/dev/null 2>&1; then
 fi
 
 echo "已从容器 ${CNAME} 同步 ${count} 个应用（跳过 ${skipped} 个隐藏/终端/无效项；账号 ${RUN_USER}，HOME=${RUN_HOME}，DISPLAY=${EFFECTIVE_DISPLAY}）。"
+if [ "${customized_count}" -gt 0 ]; then
+    echo "其中 ${customized_count} 个应用按启动清单 ${CONF_FILE} 追加了启动参数、环境变量或启动前命令。"
+fi
 if [ "${count}" -gt 0 ]; then
     echo "提示：若点击后无窗口显示，请在宿主机执行 xhost +si:localuser:#${RUN_UID} 放行容器账号。"
 fi

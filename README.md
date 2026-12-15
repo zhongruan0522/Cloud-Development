@@ -57,6 +57,29 @@ apt 安装清单（`sdks/apt-list/`）只需维护一个 `packages.txt`：支持
 
 脚本会自动识别容器主账号（`development`）、真实家目录（`HOME=/home/development`）与 `DISPLAY`，并自动过滤镜像预装应用以及 `NoDisplay=true`、`Hidden=true`、`Terminal=true` 条目；容器内增删软件后重新执行即可对齐。
 
+### 按应用定制启动方式（启动清单）
+
+宿主机上的启动器默认照搬容器内 `.desktop` 的 `Exec`。要给某个应用追加参数、带进环境变量，或在启动前先在容器里执行一条命令，写进启动清单 [`scripts/docker-app-sync.conf`](scripts/docker-app-sync.conf)：每个应用一节，节名是容器内 `.desktop` 的文件名去掉 `.desktop`。
+
+```ini
+[com.example.App]
+args = --some-switch=1
+env = LANG=zh_CN.UTF-8
+before = /opt/sdks/my-app/prepare.sh
+when = test -f /opt/sdks/my-app/.ready
+```
+
+| 键 | 作用 |
+|---|---|
+| `args` | 追加到应用启动命令末尾，每节最多一行 |
+| `env` | 启动时带进容器的环境变量，`KEY=VALUE`，可多行 |
+| `before` | 启动应用前在容器内、以应用账号执行的命令，可多行，按书写顺序执行 |
+| `when` | 可选，`before` 的执行条件：退出码 0 才执行 `before`，1 则直接启动应用，其余退出码按出错处理 |
+
+- 带 `before` 的应用，宿主机上的 `.desktop` 指向一个启动器脚本（`~/.local/share/docker-app-sync/<容器>/`）：先执行启动前命令，全部通过再启动应用。任一条失败即中止本次启动，原因写标准错误，宿主机装有 `notify-send` 时同时弹出桌面通知；命令输出追加到 `~/.cache/docker-app-sync/<容器>-<应用>.log`。同一应用的启动串行执行，前一次启动前命令未结束时后一次排队等待。
+- 清单、容器与启动前命令引用的文件都校验通过后才开始改动宿主机上已有的菜单项：任一行不合法，同步中止并指出行号；`before` 写成单个文件路径而容器内不存在时同样中止。
+- 容器与宿主机共享 D-Bus 会话总线时，Electron/Chromium 系应用会把文件选择框交给宿主机 portal 去弹，选到的是宿主机的文件。仓库自带的清单为 Claude Desktop 与 VS Code 关闭了 portal 文件选择器；Claude Desktop 另带一条启动前命令：简体中文汉化补丁随应用重装或升级丢失，补丁版本与已装版本不一致时启动前重新打上（脚本路径按汉化仓库的实际位置修改）。
+
 ## 账号与权限
 
 容器引导、supervisord、sshd、dockerd 与各数据库由 root 负责；日常使用镜像预建的主账号 `development`（uid/gid 1000）。
