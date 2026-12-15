@@ -44,4 +44,4 @@ format     = sources
 
 [packages]
 claude-desktop=19.9903.1
-code
+code=1.151.0-1797318014
