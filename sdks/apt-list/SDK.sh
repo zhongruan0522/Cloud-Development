@@ -12,8 +12,8 @@
 # 清单里所有包都已满足时不访问网络也不修改 /etc/apt。
 #
 # 安装包缓存是同目录的 cache/archives/（随挂载卷跨容器重建保留）：安装时下载的
-# .deb 留在这里，容器重建后重装直接取用。清单里不锁版本的包只保留当前版本的
-# 安装包；锁版本的包保留缓存过的各版本，切回旧版本不必重新下载。
+# .deb 留在这里，容器重建后重装直接取用。清单里每个包只保留一版安装包：锁版本的
+# 包是清单里的版本，不锁版本的包是仓库当前最新版；改了版本号，旧版安装包随即清掉。
 # 手动执行 `bash SDK.sh --warm-cache` 只下载不安装，为清单里的包补齐缓存。
 # 任一行校验不合法则整份清单不执行并指出行号。
 # 契约详见 sdks/README.md。
@@ -457,32 +457,46 @@ if [ "${has_base_source}" = "0" ]; then
     warn "未在 /etc/apt 中检测到 Debian 基础系统源；请勿将宿主机目录挂载到整个 /etc/apt（会遮蔽镜像自带的基础源与配置），否则依赖解析可能失败"
 fi
 
-# 安装成功后收尾安装包缓存：
+# 安装（预热）成功后收尾安装包缓存：
 #   - 清掉未下完的残片（partial）；
-#   - 清单里不锁版本的包只保留当前安装版本的安装包。当前版本的包一定在缓存里，
-#     不在说明文件名规则与实际不符，此时不动这个包的缓存；锁版本的包不清理，
-#     保留缓存过的各版本；
+#   - 清单里每个包只保留一版安装包：锁版本的包是清单里的版本，不锁版本的包是仓库
+#     当前最新版（容器重建时会装的那一版），其余版本的安装包删除；仓库里已没有
+#     可用版本的包不动它的缓存；
 #   - 目录归主账号，便于在宿主机上查看与清理；挂载的文件系统不支持改属主时保留
 #     root 属主并给出 WARNING，缓存照常可用。
+# 各包要留在缓存里的版本，与 pkg_names 同下标。未锁版本的包取仓库当前候选版本，
+# 它来自本次刷新的索引，须在索引清掉之前记下。
+cache_target_versions=()
+remember_cache_targets() {
+    local i pkg ver
+    cache_target_versions=()
+    for i in "${!pkg_names[@]}"; do
+        pkg="${pkg_names[${i}]}"
+        ver="${pkg_versions[${i}]}"
+        if [ -z "${ver}" ]; then
+            ver="$(LC_ALL=C apt-cache policy "${pkg}" 2>/dev/null | sed -n 's/^  Candidate: //p' || true)"
+            if [ -z "${ver}" ] || [ "${ver}" = "(none)" ]; then
+                warn "包 ${pkg} 在当前的源里没有可用版本，缓存里它的安装包保持不动"
+                ver=""
+            fi
+        fi
+        cache_target_versions+=("${ver}")
+    done
+}
+
 finish_deb_cache() {
-    local pkg ver arch keep removed
+    local i pkg ver removed
     rm -rf "${DEB_CACHE_DIR}/partial"
-    if [ "${WARM_CACHE}" = "0" ]; then
-        for i in "${!pkg_names[@]}"; do
-            [ -z "${pkg_versions[${i}]}" ] || continue
-            pkg="${pkg_names[${i}]}"
-            ver="$(dpkg-query -W -f='${Version}' "${pkg}" 2>/dev/null || true)"
-            arch="$(dpkg-query -W -f='${Architecture}' "${pkg}" 2>/dev/null || true)"
-            [ -n "${ver}" ] && [ -n "${arch}" ] || continue
-            keep="${pkg}_${ver#*:}_${arch}.deb"
-            [ -f "${DEB_CACHE_DIR}/${keep}" ] || continue
-            while IFS= read -r removed; do
-                [ -n "${removed}" ] || continue
-                rm -f "${removed}"
-                log "清理旧版本安装包：${removed##*/}"
-            done < <(find "${DEB_CACHE_DIR}" -maxdepth 1 -type f -name "${pkg}_*.deb" ! -name "${keep}")
-        done
-    fi
+    for i in "${!pkg_names[@]}"; do
+        ver="${cache_target_versions[${i}]}"
+        [ -n "${ver}" ] || continue
+        pkg="${pkg_names[${i}]}"
+        while IFS= read -r removed; do
+            [ -n "${removed}" ] || continue
+            rm -f "${removed}"
+            log "清理其它版本的安装包：${removed##*/}"
+        done < <(find "${DEB_CACHE_DIR}" -maxdepth 1 -type f -name "${pkg}_*.deb" ! -name "${pkg}_${ver#*:}_*.deb")
+    done
     if [ "$(id -u)" = "0" ] && [ -n "${CACHE_OWNER}" ] && [ "${CACHE_OWNER}" != "root" ]; then
         chown -R "${CACHE_OWNER}" "${SDK_DIR}/cache" 2>/dev/null \
             || warn "安装包缓存 ${SDK_DIR}/cache 的属主未能交给 ${CACHE_OWNER}（挂载的文件系统不支持改属主）"
@@ -537,6 +551,9 @@ fi
 
 rc=0
 apt-get install "${apt_cache_args[@]}" "${install_args[@]}" "${to_install[@]}" || rc=$?
+if [ "${rc}" = 0 ]; then
+    remember_cache_targets
+fi
 drop_lists
 if [ "${rc}" != 0 ]; then
     if [ "${has_base_source}" = "0" ]; then
