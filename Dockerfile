@@ -21,9 +21,9 @@
 # 这样高频包升级时，低频/重型层才能命中缓存不重建。
 #
 # 当前顺序（自上而下，父→子）：
-#   1. Codex          ← npm，中频
-#   2. Claude Code    ← npm，版本锁定
-#   3. codex-security ← npm，高频（0.x 早期阶段，迭代极快）
+#   1. Claude Code    ← npm，版本锁定，仅手动更新（最低频，居父端）
+#   2. Codex          ← npm，中频
+#   3. codex-security ← npm，高频（0.x 早期阶段，迭代极快），与 Codex 同族相邻（两件套）
 #   4. Antigravity    ← 官方清单最新版二进制直装，高频（1.x 早期阶段）
 #   5. opencode       ← npm，最高频（用户感知最强的小版本迭代）
 #   6. openchamber    ← pnpm，最高频（与 opencode 同频发布，且运行时托管 opencode 进程）
@@ -36,23 +36,25 @@ FROM ${BASE_IMAGE}
 
 ARG OPENCODE_VERSION=latest
 ARG CODEX_VERSION=latest
-ARG CLAUDE_CODE_VERSION=2.1.345
+ARG CLAUDE_CODE_VERSION=2.1.347
 ARG CODEX_SECURITY_VERSION=latest
 ARG ANTIGRAVITY_VERSION=latest
 ARG OPENCHAMBER_VERSION=latest
 
-# === 1. Codex（npm，中频）===
-# 独立层：单个 npm 包升级只重建本层。
-# npm cache clean 必须与安装同一 RUN：动态层继承 Base 层 ENV HOME=/root，
-# npm 缓存落在 /root/.npm，跨层删除不缩小镜像。
-RUN npm install -g @openai/codex@${CODEX_VERSION} \
-    && npm cache clean --force
-
-# === 2. Claude Code（npm，版本锁定）===
+# === 1. Claude Code（npm，版本锁定）===
 # 官方 npm 包 @anthropic-ai/claude-code，版本即上方 ARG CLAUDE_CODE_VERSION 的默认值，
 # 不参与自动更新，改版本只改该 ARG；@cometix/ccline 为配套工具，同层安装。
+# 仅手动更新、频率最低，故居父端：手动改版时下游各层随之一次性重建，
+# 属可控成本；其余组件的自动更新则永远命中本层缓存，互不拖动。
+# npm cache clean 必须与安装同一 RUN：动态层继承 Base 层 ENV HOME=/root，
+# npm 缓存落在 /root/.npm，跨层删除不缩小镜像。
 RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
     && npm install -g @cometix/ccline \
+    && npm cache clean --force
+
+# === 2. Codex（npm，中频）===
+# 独立层：单个 npm 包升级只重建本层。
+RUN npm install -g @openai/codex@${CODEX_VERSION} \
     && npm cache clean --force
 
 # === 3. codex-security（npm，高频）===
@@ -87,7 +89,7 @@ RUN set -eux \
     && /usr/local/bin/agy --version \
     && rm -rf /tmp/agy-manifest.json /tmp/agy.tar.gz /tmp/antigravity
 
-# === 5. opencode（最高频，必须排最后）===
+# === 5. opencode（npm，最高频）===
 # 官方 npm 包 @opencode/cli（2.x）。postinstall 会把命中平台的二进制硬链进包内
 # bin/，因此装完裁掉其余平台包不影响运行。
 # rm -rf 必须与 install 在同一 RUN 内：Docker 层叠加，
