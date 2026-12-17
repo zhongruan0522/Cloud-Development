@@ -43,5 +43,5 @@ arch       = $(arch)
 format     = sources
 
 [packages]
-claude-desktop=19.9903.1
+claude-desktop=19.28495.1
 code=1.151.0-1797318014
