@@ -42,6 +42,20 @@ components = main
 arch       = $(arch)
 format     = sources
 
+# ChatGPT 桌面版（内置 Codex）。OpenAI 不在 CDN 上独立托管 apt 公钥，key 只内嵌在
+# .deb 的 postinst 里并同步发布到 Ubuntu keyserver；key_fpr 校验兜底防替换。
+[repo:chatgpt]
+key_url    = https://keyserver.ubuntu.com/pks/lookup?op=get&search=0x3BFA0E4AE8B8CC16A2D9BA684A3B4A566C4660E4
+key_path   = /usr/share/keyrings/chatgpt-archive-keyring.gpg
+key_mode   = dearmor
+key_fpr    = 3BFA0E4AE8B8CC16A2D9BA684A3B4A566C4660E4
+uri        = https://persistent.oaistatic.com/codex-app-prod/linux/deb
+suites     = stable
+components = main
+arch       = $(arch)
+format     = sources
+
 [packages]
 claude-desktop=19.28495.1
 code=1.151.0-1797318014
+chatgpt=26.1215.22330

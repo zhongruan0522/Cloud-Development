@@ -121,7 +121,7 @@ fonts-wqy-microhei   # 行内注释
 
 ### 内置 GUI 软件数据与策略文件清单
 
-仓库自带的 `sdks/apt-list/packages.txt` 默认声明了 **Claude Desktop**（锁定 `19.9903.1`）与 **VS Code**（`code`，锁定 `1.151.0-1797318014`）。以下路径按需自行挂入 `docker-compose.yml`，未直接写入仓库默认 compose：
+仓库自带的 `sdks/apt-list/packages.txt` 默认声明了 **Claude Desktop**（锁定 `19.9903.1`）、**VS Code**（`code`，锁定 `1.151.0-1797318014`）与 **ChatGPT Desktop**（`chatgpt`，锁定 `26.1215.22330`）。以下路径按需自行挂入 `docker-compose.yml`，未直接写入仓库默认 compose：
 
 #### 1. Claude Desktop
 
@@ -144,6 +144,16 @@ fonts-wqy-microhei   # 行内注释
 | 共享数据（可选） | `/home/development/.vscode-shared` | VS Code 跨配置共享目录 |
 | Remote-SSH 服务端 | `/home/development/.vscode-server` | 远程开发服务端数据（默认 compose 已挂载） |
 | 组织策略（可选） | `/etc/vscode/policy.json` | VS Code 1.106+ Linux JSON 托管策略文件 |
+
+#### 3. ChatGPT Desktop（内置 Codex）
+
+原生 Chromium 壳（内核 Chromium 159，非 Electron），桌面入口 ID 为 `chatgpt`，注册 `codex://` URL scheme。
+
+| 类别 | 容器内路径 | 说明 |
+|---|---|---|
+| MDM 组织策略 | `/etc/opt/codex/policies` | Chromium 风格 JSON 托管策略目录（`managed/` 与 `recommended/`） |
+| 用户数据 | `/home/development/.config/Codex` | 登录态、本地配置、Codex 运行时元数据与日志 |
+| 缓存 | `/home/development/.cache/Codex` | Codex 运行时包下载缓存（可挂卷避免重建后重复下载） |
 
 ## 数据库 SDK
 
