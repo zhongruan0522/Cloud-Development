@@ -659,6 +659,8 @@ RUN set -eux; \
 #     （CentOS 的含），运行期经 supervisord/SDK.sh 以 LD_PRELOAD 注入；
 #   - ncurses5/tinfo5/edit.so.0/readline.so.6 为 CentOS 时代 SONAME，软链至
 #     Debian 13 对应新 SONAME（符号集超集，向前兼容）；
+#   - libaio.so.1 同为 CentOS 时代 SONAME：libaio1t64 的库文件名是 libaio.so.1t64
+#     （导出符号版本仍为 LIBAIO_0.1/0.4），软链补齐；
 #   - 包内自带旧 libstdc++ 会反向拖累系统 libicu 加载（GLIBCXX_3.4.30 报错），
 #     替换为指向系统 libstdc++ 的软链；
 #   - libodbc2：dblink.so 硬依赖 unixODBC（官方 openEuler/CentOS 环境自带，
@@ -688,6 +690,7 @@ RUN set -eux; \
     ln -sf libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5; \
     ln -sf libedit.so.2 /usr/lib/x86_64-linux-gnu/libedit.so.0; \
     ln -sf libreadline.so.8 /usr/lib/x86_64-linux-gnu/libreadline.so.6; \
+    ln -sf libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; \
     rm /opt/opengauss/lib/libstdc++.so.6; \
     ln -s /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /opt/opengauss/lib/libstdc++.so.6; \
     useradd -r -m -U -d /var/lib/opengauss -s /bin/bash omm; \
