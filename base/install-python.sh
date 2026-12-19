@@ -26,6 +26,12 @@ set -euo pipefail
 # 元数据 Name 不一致会被 pip 丢弃，随后其源码包的构建依赖（flit_core）在 CPU 索引
 # 中不存在，导致解析失败。torch 的 +cpu 本地版本号高于 PyPI 同版本，
 # extra-index 不会误选 CUDA 轮子。
+# 系统包管理器自带的 typing_extensions 没有 RECORD 文件，pip 无法升级它，而 torch 等要求
+# 更新的版本。trixie 上它经 supervisor → python3-pkg-resources 依赖链进入
+# /usr/lib/python3/dist-packages。--ignore-installed 让 pip 不去卸载它，直接安装 pip 自有
+# 副本：落在 /usr/local 的 dist-packages，导入时优先于 dpkg 的那份。
+python3 -m pip install --no-cache-dir --break-system-packages --ignore-installed typing-extensions
+
 xargs -r python3 -m pip install --no-cache-dir --break-system-packages \
     --index-url https://download.pytorch.org/whl/cpu \
     --extra-index-url https://pypi.org/simple <<'PACKAGES'
