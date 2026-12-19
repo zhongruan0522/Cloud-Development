@@ -121,7 +121,7 @@ fonts-wqy-microhei   # 行内注释
 
 ### 内置 GUI 软件数据与策略文件清单
 
-仓库自带的 `sdks/apt-list/packages.txt` 默认声明了 **Claude Desktop**（锁定 `19.9903.1`）、**VS Code**（`code`，锁定 `1.151.0-1797318014`）与 **ChatGPT Desktop**（`chatgpt`，锁定 `26.1215.22330`）。以下路径按需自行挂入 `docker-compose.yml`，未直接写入仓库默认 compose：
+仓库自带的 `sdks/apt-list/packages.txt` 默认声明了 **Claude Desktop**（锁定 `19.28495.1`）、**VS Code**（`code`，锁定 `1.151.0-1797318014`）与 **ChatGPT Desktop**（`chatgpt`，不锁版本，安装仓库当前最新版）。以下路径按需自行挂入 `docker-compose.yml`，未直接写入仓库默认 compose：
 
 #### 1. Claude Desktop
 

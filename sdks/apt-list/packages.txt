@@ -58,4 +58,4 @@ format     = sources
 [packages]
 claude-desktop=19.28495.1
 code=1.151.0-1797318014
-chatgpt=26.1215.22330
+chatgpt
