@@ -98,7 +98,7 @@ setup_ldconfig() {
 # 删除；不执行包 maintainer 脚本，也不改动系统已装软件（依赖解析以容器现有
 # dpkg 状态为准，只取缺失项）。MYSQL_APT_SOURCES 中的额外 apt 源行（Oracle
 # MySQL 官方源的国内镜像与公钥，由 deploy_mysql 填入）写入临时 sourceparts
-# 目录（系统 /etc/apt/sources.list.d 的软链 + 一个额外 .list），不改动系统
+# 目录（系统 /etc/apt/sources.list.d 的副本 + 一个额外 .list），不改动系统
 # apt 配置。
 fetch_debs() {
     local aptroot="${SDK_TMP}/apt" deb n=0 f
@@ -107,9 +107,9 @@ fetch_debs() {
     mkdir -p "${aptroot}/lists/partial" "${aptroot}/debs/partial" \
         "${aptroot}/sources.list.d"
     for f in /etc/apt/sources.list.d/*; do
-        [ -e "${f}" ] || continue
-        ln -s "${f}" "${aptroot}/sources.list.d/${f##*/}" \
-            || fatal "apt 源目录镜像失败：${f}"
+        [ -f "${f}" ] || continue
+        cp -L "${f}" "${aptroot}/sources.list.d/${f##*/}" \
+            || fatal "apt 源配置复制失败：${f}"
     done
     if [ "${#MYSQL_APT_SOURCES[@]}" -gt 0 ]; then
         printf '%s\n' "${MYSQL_APT_SOURCES[@]}" \

@@ -201,6 +201,15 @@ wire_system_paths() {
 #     放行行（远程仍 scram-sha-256 密码认证；对外暴露由 compose 端口映射控制）。
 manage_postgresql_conf() {
     local conf="${PG_DATA}/postgresql.conf" hba="${PG_DATA}/pg_hba.conf"
+    # 卷带入的旧布局数据目录可能没有数据目录内配置（原 Debian 布局配置在
+    # /etc/postgresql 下）：缺失时补建默认文件
+    if [ ! -f "${conf}" ]; then
+        : > "${conf}" || fatal "PostgreSQL postgresql.conf 创建失败"
+    fi
+    if [ ! -f "${hba}" ]; then
+        printf 'local all all trust\nhost all all all scram-sha-256\n' > "${hba}" \
+            || fatal "PostgreSQL pg_hba.conf 创建失败"
+    fi
     sed -i '/^# >>> sdks-pg-managed >>>$/,/^# <<< sdks-pg-managed <<<$/d' "${conf}" \
         || fatal "PostgreSQL postgresql.conf 托管块清理失败"
     cat >> "${conf}" <<EOF || fatal "PostgreSQL postgresql.conf 写入失败"
@@ -213,6 +222,10 @@ EOF
     sed -i 's/\bpeer\b/trust/g' "${hba}" || fatal "PostgreSQL pg_hba.conf 改写失败"
     grep -q '^host all all all scram-sha-256$' "${hba}" \
         || echo 'host all all all scram-sha-256' >> "${hba}"
+    chown postgres:postgres "${conf}" "${hba}" \
+        || fatal "PostgreSQL 配置文件属主对齐失败"
+    chmod 600 "${conf}" "${hba}" \
+        || fatal "PostgreSQL 配置文件权限设置失败"
 }
 
 init_and_start_postgresql() {
