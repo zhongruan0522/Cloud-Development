@@ -3,9 +3,10 @@
 # MySQL 8.4 本地数据库挂载式部署脚本（随仓库自带，官方模板）
 # ==========================================
 # 契约（详见 sdks/README.md）：二进制不在镜像内，首启经系统 apt 源（镜像自带
-# Debian trixie 配置）下载缺失的系统依赖，并从国内镜像的 Oracle MySQL 官方
-# apt 源（中科大镜像 trixie mysql-8.4-lts 组件，MYSQL_MIRROR / MYSQL_KEY_URL
-# 可覆盖）下载 mysql-community-server-core / mysql-community-client-core /
+# Debian trixie 配置）下载缺失的系统依赖，并从 Oracle MySQL 官方 apt 源的
+# 教育网联合镜像站（mirrors.cernet.edu.cn，统一入口自动跳转就近成员镜像；
+# trixie mysql-8.4-lts 组件，MYSQL_MIRROR / MYSQL_KEY_URL 可覆盖）下载
+# mysql-community-server-core / mysql-community-client-core /
 # mysql-community-client / mysql-community-client-plugins / mysql-common，统一
 # 解包到 sdk/（usr/ 根布局，只解包不执行包 maintainer 脚本、不改动系统已装
 # 软件）；安装包与 apt 索引落在 tmp/，部署完成后整体删除。sdk/ 在挂载卷上跨
@@ -43,8 +44,8 @@ SDK_ROOT="${SDK_DIR}/sdk"
 SDK_TMP="${SDK_DIR}/tmp"
 MYSQL_STAMP="${SDK_ROOT}/.installed"
 MYSQL_STAMP_VALUE="8.4"
-MYSQL_REPO="${MYSQL_MIRROR:-https://mirrors.ustc.edu.cn/mysql-repo/apt/debian}"
-MYSQL_KEY_URL="${MYSQL_KEY_URL:-https://mirrors.ustc.edu.cn/mysql-repo/RPM-GPG-KEY-mysql-2025}"
+MYSQL_REPO="${MYSQL_MIRROR:-https://mirrors.cernet.edu.cn/mysql/apt/debian}"
+MYSQL_KEY_URL="${MYSQL_KEY_URL:-https://mirrors.cernet.edu.cn/mysql/RPM-GPG-KEY-mysql-2025}"
 MYSQL_APT_PACKAGES=(
     mysql-community-server-core
     mysql-community-client-core
