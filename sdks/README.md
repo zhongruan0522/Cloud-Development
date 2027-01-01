@@ -2,7 +2,7 @@
 
 镜像本体不含 Flutter / Android SDK / Gradle / Rust / apk-tools。这些组件以 **挂载式 SDK** 形态提供：compose 把本目录挂进容器 `/opt/sdks`，entrypoint **第三波【可选组件】** 后台执行各 `SDK.sh`，自动部署并注入环境变量。
 
-内置数据库与 Redis 走同一机制：二进制由 Base 层安装，这里只放部署脚本，目录在即启用、首启自动初始化，数据默认随容器重建清空（见[数据库 SDK](#数据库-sdk)）。
+内置数据库与 Redis 走同一机制：二进制不在镜像内，首启下载并解包到各自 `sdk/`，安装包部署后清理；目录在即启用、自动初始化，数据默认随容器重建清空（见[数据库 SDK](#数据库-sdk)）。
 
 apt 安装清单（`apt-list`）同样随仓库自带：在 `packages.txt` 里维护第三方 apt 源与待安装包（支持版本锁定），容器启动时自动装上尚未安装的包（见 [apt 安装清单](#apt-安装清单)）。
 
@@ -20,15 +20,15 @@ sdks/                          ← compose 挂载 → /opt/sdks
 ├── rust/                      ← 同上；sdk/rustup + sdk/cargo 即 RUSTUP/CARGO_HOME
 ├── apk-tools/                 ← 同上；bin/ 为统一 wrapper 目录
 ├── apt-list/                  ← apt 安装清单：SDK.sh + packages.txt（支持第三方源与版本锁定）；cache/ 为安装包缓存
-├── pg/                        ← 数据库 SDK：SDK.sh + healthcheck.sh 两个脚本
-├── mysql/                     ← 同上
-├── opengauss/                 ← 同上
-├── kingbase/                  ← 同上
-├── dm/                        ← 同上
+├── pg/                        ← 数据库 SDK：SDK.sh + healthcheck.sh；sdk/ 存解包产物，tmp/ 为 apt/下载临时目录
+├── mysql/                     ← 同上；sdk/ 为 Oracle MySQL 包与依赖库解包产物
+├── opengauss/                 ← 同上；sdk/opengauss 即安装目录（/opt/opengauss 软链至此）
+├── kingbase/                  ← 同上；sdk/opt/Kingbase/ES/Server（/opt/Kingbase 软链至此）
+├── dm/                        ← 同上；sdk/dmdbms（/opt/dmdbms 软链至此）
 └── redis/                     ← 同上
 ```
 
-工具链 SDK 的 `sdk/` 与 `cache/` 均在挂载卷上：**容器重建不丢，换版本 = 删掉 `sdk/`（或改版本 env）下次启动自动重拉**。已加入 `.gitignore`，clone 仓库不会拖带 GB 级二进制。数据库 SDK 目录里只有脚本，数据不落在这里。
+工具链 SDK 的 `sdk/` 与 `cache/` 均在挂载卷上：**容器重建不丢，换版本 = 删掉 `sdk/`（或改版本 env）下次启动自动重拉**。已加入 `.gitignore`，clone 仓库不会拖带 GB 级二进制。数据库 SDK 的 `sdk/` 同样在挂载卷上（二进制与依赖库），数据不落在这里。
 
 ## SDK.sh 契约（自定义 SDK 按此编写）
 
@@ -164,14 +164,15 @@ fonts-wqy-microhei   # 行内注释
 | `opengauss` | openGauss 7.0.0（Oracle 兼容模式） | 15433 | omm | `gsql -h 127.0.0.1 -p 15433 -U omm -W "$DB_PASSWORD" -d postgres` |
 | `kingbase` | KingbaseES V9R2（oracle 模式） | 54321 | system | `ksql -p 54321 -U system -d test`（socket 免密） |
 | `dm` | 达梦 DM8 | 15236 | SYSDBA | `disql 'SYSDBA/"$DB_PASSWORD"@localhost:15236'` |
-| `redis` | Redis 7 | 16379 | redis（另保留官方默认用户 default） | `REDISCLI_AUTH="$DB_PASSWORD" redis-cli -p 16379` |
+| `redis` | Redis 8 | 16379 | redis（另保留官方默认用户 default） | `REDISCLI_AUTH="$DB_PASSWORD" redis-cli -p 16379` |
 
+- **部署与安装包**：二进制不在镜像内，首启由各 `SDK.sh` 下载并解包到 `sdks/<目录>/sdk/`：PostgreSQL 与 Redis 经系统 apt 源（镜像自带 Debian trixie 配置）下载，openGauss 主包经华为云 OBS 下载、缺失依赖经系统 apt 源下载，MySQL 主包经 Oracle 官方源国内镜像（中科大，`MYSQL_MIRROR` / `MYSQL_KEY_URL` 可覆盖）下载、缺失依赖经系统 apt 源下载，KingbaseES 经阿里云 OSS 下载，DM8 经本仓库 GitHub Release（tag `No`）下载。只解包不执行包脚本、不改动系统已装软件；安装包与 apt 索引落在 `tmp/`，部署完成即整体删除。系统路径（`/usr/lib/postgresql/17`、`/usr/share/postgresql/17`、`/usr/sbin/mysqld`、`/usr/lib/mysql`、`/usr/share/mysql-8.4`、`/opt/opengauss`、`/opt/Kingbase`、`/opt/dmdbms` 等）每次启动软链到 `sdk/`，缺失依赖库解包在 `sdk/usr/lib/x86_64-linux-gnu` 并经 `/etc/ld.so.conf.d/zz-sdk-<目录>.conf` 注册 ldconfig；删掉某库的 `sdk/` 后重启容器即重新部署。
 - **密码**：统一取 `DB_PASSWORD`。五个关系库仅首启初始化时写入，已有数据不追溯（改密进容器 `ALTER USER`）；Redis 每次启动按当前值重写配置，密码始终与该变量一致。openGauss 初始用户密码的字符仅限数字、字母与官方文档列出的特殊字符（`~!@#$%^&*()-_=+\|[{}]:;,.<>/?`），不能含空格与引号；openGauss / DM8 有强制复杂度（见 compose 注释）。
 - **内存预算**：达梦与 openGauss 各按 4GB 配置，和密码一样仅首启初始化时写入，已有数据不追溯。达梦由初始化工具按 4GB 预算推导全部内存参数；openGauss 写入实例内存上限 `max_process_memory` 与四个共享缓冲区的取值，它只在扣掉这些之后留给查询的动态内存不少于 2GB 时才启用内存限额，所以不要单独调大这几个缓冲区。
-- **连接**：上表命令以主账号身份直接执行。`gsql`、`ksql`、`disql` 的命令入口 `/usr/local/bin/<客户端>` 由各自 `SDK.sh` 每次启动重建：包装脚本转执行 Base 层的全路径二进制（`gsql` 的入口另导出包内库路径 `LD_LIBRARY_PATH`），`/usr/local/bin` 在镜像 `PATH` 与登录 shell 默认 `PATH` 上，登录 shell 与 `docker exec` 等非登录 shell 均可直接调用。socket 免密的范围：PostgreSQL 与 KingbaseES 对任意系统账号开放；openGauss 仅初始用户 omm 以系统账号 omm 身份可免密；MySQL、达梦、Redis 一律密码。达梦密码本身含双引号时连接串无法表达，改用 `disql SYSDBA@localhost:15236` 按提示输入密码。各库走 TCP 均为 `127.0.0.1` 加上表端口；PostgreSQL 的 `psql` 走 socket 时由 Debian 的包装脚本自动选中唯一的 17/main 集群，不必带端口，其余 libpq 客户端走 socket 须显式带 `-p 15432`（socket 文件名含端口号）。
+- **连接**：上表命令以主账号身份直接执行。各库客户端命令由各自 `SDK.sh` 每次启动重建入口：`/usr/local/bin` 下的包装脚本（PostgreSQL 全部客户端、`gsql`、`ksql`、`disql`）转执行 SDK 内的全路径二进制（PostgreSQL 客户端入口设默认 `PGPORT=15432`，`gsql` 入口导出包内库路径 `LD_LIBRARY_PATH`），MySQL 与 Redis 的客户端软链到 `/usr/bin`（指向 SDK 内二进制）。`/usr/local/bin` 在镜像 `PATH` 与登录 shell 默认 `PATH` 上，登录 shell 与 `docker exec` 等非登录 shell 均可直接调用。socket 免密的范围：PostgreSQL 与 KingbaseES 对任意系统账号开放；openGauss 仅初始用户 omm 以系统账号 omm 身份可免密；MySQL、达梦、Redis 一律密码。达梦密码本身含双引号时连接串无法表达，改用 `disql SYSDBA@localhost:15236` 按提示输入密码。各库走 TCP 均为 `127.0.0.1` 加上表端口；PostgreSQL 的客户端入口默认端口即 15432，`psql -U postgres` 走 socket 免密不必带端口，直接调用 sdk 内二进制（`/usr/lib/postgresql/17/bin/` 下）时须显式带 `-p 15432`（socket 文件名含端口号）。
 - **监听与端口**：各库统一 `0.0.0.0`，对外暴露由 compose 端口映射控制（默认不发布端口）。端口即上表"端口"列：PostgreSQL、openGauss、MySQL、达梦、Redis 在 5432、5433、3306、5236、6379 的基础上各加 10000，MySQL 的 X 插件端口同样加 10000 为 23360，KingbaseES 保持官方默认 54321，以错开默认端口，容器以宿主网络运行时不与宿主机上已有的服务抢端口。端口是各 `SDK.sh`、`healthcheck.sh` 与 `base/supervisord.conf` 的共同约定，改动须同步。
 - **数据位置与生命周期**：数据目录在挂载目录之外（`/var/lib/postgresql`、`/var/lib/mysql`、`/var/lib/opengauss`、`/var/lib/kingbase`、`/var/lib/dm8`、`/var/lib/redis`），默认落容器可写层——**容器重建即全新**（换镜像、`docker compose down` 后再 `up`）；`docker restart`、宿主重启、异常自动拉起仍是同一个容器，数据保留。需要跨重建保留某个库的数据时，在 compose 为对应路径挂卷即可，`SDK.sh` 对"镜像留空数据目录 / 挂空卷 / 挂已有数据卷"三种场景统一幂等。挂卷时，挂载目录与其中的数据文件由各 `SDK.sh` 每次启动对齐为该库自己的系统账号，宿主上由 Docker 代建的目录可直接挂用；属主已相符时不遍历数据卷。
-- **首启耗时**：各库初始化 5-30s，后台进行，不阻塞 SSH / 主服务就绪；初始化期间容器被停止，下次启动由各脚本的 `.initializing` 标记识别并清理重建。
+- **首启耗时**：首次部署含下载安装介质，耗时取决于网络（DM8 约 860MB，其余为数十至数百 MB 量级），与各库初始化（5-30s）都在后台进行，不阻塞 SSH / 主服务就绪；已部署后启动秒过。初始化期间容器被停止，下次启动由各脚本的 `.initializing` 标记识别并清理重建。
 - **拉起方式**：`SDK.sh` 只做初始化并经 `supervisorctl` 拉起 `base/supervisord.conf` 中对应的程序段（`autostart=false`）。手动重跑：`sudo bash /opt/sdks/<目录>/SDK.sh`；已初始化时直接 `supervisorctl start <程序名>`。
 - **DM8 的 CPU 要求**：当前构建要求 AVX-512 指令集，不支持的 CPU 上 SDK 部署失败（FATAL 提示）、容器照常运行；此类机器设 `ENABLE_DM=0` 跳过。
 
@@ -185,7 +186,7 @@ fonts-wqy-microhei   # 行内注释
 | 程序日志 | `/var/log/supervisor/<程序段名>.log` | supervisord 托管程序（`openchamber`、`magpie`、`dockerd`、`postgresql`、`mysql`、`opengauss`、`kingbase`、`dm`、`redis`）的 stdout 与 stderr 合并输出；跨启动追加，每次拉起前有一行带时间戳的启动分隔行（`===== <日期 时间> 启动 <程序段名> =====`），程序自身的输出多不带时间戳，跨启动的时间定位靠这一行与 `/tmp/supervisord.log` 里启动、退出的时间戳；按大小轮转，现行文件 10MB，另保留 `.log.1`、`.log.2`。`magpie.log` 含 Magpie 横幅里的登录链接，贴日志给别人时注意 |
 | supervisord 自身日志 | `/tmp/supervisord.log` | 程序段的状态迁移（spawned / exited / gave up 等） |
 
-查看示例（宿主机上执行）：`docker exec Development tail -n 100 /var/log/supervisor/redis.log`。数据库自带的日志文件不在此列，仍按各自约定落盘：openGauss 在数据目录的 `pg_log`，KingbaseES 在数据目录的 `sys_log`，达梦在 `/opt/dmdbms/log`。
+查看示例（宿主机上执行）：`docker exec Development tail -n 100 /var/log/supervisor/redis.log`。数据库自带的日志文件不在此列，仍按各自约定落盘：openGauss 在数据目录的 `pg_log`，KingbaseES 在数据目录的 `sys_log`，达梦在 `/opt/dmdbms/log`（即 `sdks/dm/sdk/dmdbms/log`）。
 
 ## 官方组件与版本覆盖
 
@@ -197,7 +198,7 @@ fonts-wqy-microhei   # 行内注释
 | rust | 1.95.0 | `RUST_VERSION`、`RUST_MIRROR` | rustup 机制，换版本增量装、旧工具链保留；镜像默认国内 rsproxy.cn（rustup-init/dist/crates 全链路），安装失败自动退化官方源重试一次，`RUST_MIRROR=official` 强制官方，显式设 `RUSTUP_DIST_SERVER`/`RUSTUP_UPDATE_ROOT` 则完全尊重外部值 |
 | apk-tools | 3.0.2 / 1.5.5 / 2.4.35 / 1.3.0 | `APKTOOL_VERSION` 等 4 个同名 env | 任一版本变更整目录重部署 |
 
-覆盖方式：`docker-compose.yml` 的 `environment:` 加一行（如 `- FLUTTER_VERSION=3.45.0`），或直接修改对应 `SDK.sh` 的默认值（挂载卷上的文件，立即生效，无需重建镜像）。数据库版本随 Base 层镜像滚动，升级走 `Dockerfile.base`。
+覆盖方式：`docker-compose.yml` 的 `environment:` 加一行（如 `- FLUTTER_VERSION=3.45.0`），或直接修改对应 `SDK.sh` 的默认值（挂载卷上的文件，立即生效，无需重建镜像）。数据库主版本升级改对应 `SDK.sh` 里的版本号、包名与校验值，删掉该库的 `sdk/` 后重启容器重新部署；`base/supervisord.conf` 与 `healthcheck.sh` 里硬编码的版本路径（如 PostgreSQL 17）须同步修改。
 
 ## 注意事项
 

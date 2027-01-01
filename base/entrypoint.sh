@@ -92,7 +92,7 @@ fi
 #   supervisord.conf 各项 autostart 恒为 false）。SDK 三类：工具链（Flutter /
 #   Android / Gradle / Rust / apk-tools）首启下载部署、后续启动幂等秒过，env 写
 #   /etc/profile.d/zz-sdk-*.sh 运行期注入；数据库（pg / mysql / opengauss /
-#   kingbase / dm / redis）二进制由 Base 层安装，SDK.sh 只做首启初始化与拉起，
+#   kingbase / dm / redis）首启下载部署到各自 sdk/ 后再初始化与拉起，
 #   数据默认落容器可写层（容器重建即全新，docker restart 保留）；apt 安装清单
 #   （apt-list）按 packages.txt 安装尚未安装的包。全部 SDK 任务
 #   经并发闸门限流：同时在途最多 3 个，完成一个补位一个（见 sdk_gated_run）；
@@ -161,8 +161,8 @@ if [ "$(id -u)" = '0' ]; then
     rm -rf "${SDK_GATE_DIR:?}" "${STAGE_ROOT:?}" && mkdir -p "${SDK_GATE_DIR}" "${STAGE_ROOT}"
 
     # uid/gid 对齐宿主机：LOCAL_UID / LOCAL_GID 留空或为 0 即保持镜像预建的 1000；给了
-    # 别的值且与现值不同时改号，家目录下的文件随 usermod 改属主。撞上别的账号（如 1001
-    # 的 kingbase）时 usermod / groupmod 报错，入口脚本在此终止。
+    # 别的值且与现值不同时改号，家目录下的文件随 usermod 改属主。撞上别的账号时
+    # usermod / groupmod 报错，入口脚本在此终止。
     IDS_CHANGED=0
     for var in LOCAL_UID LOCAL_GID; do
         v="${!var:-0}"
@@ -422,10 +422,11 @@ EOF
     # ==========================================
     # ── 第三波【可选组件】── DockerD / Magpie（镜像内置，ENABLE 开关）+ 挂载式
     # SDK（/opt/sdks/*/SDK.sh）。DockerD 与 Magpie 无初始化步骤、非重资源组件，
-    # 走 run_bg 直接拉起；SDK 任务（工具链下载解压、数据库首启初始化均为重资源
-    # 动作：openGauss 共享内存 ~3.5G、DM8 首启初始化数据 ~0.8G、Android / Flutter
-    # 下载解压数 GB……）统一经 sdk_gated_run 闸门限流：同时在途最多 3 个
-    # （SDK_GATE_MAX），完成一个补位一个——不会多个重资源部署同时抢内存与磁盘。
+    # 走 run_bg 直接拉起；SDK 任务（工具链与数据库的下载解压部署、数据库首启
+    # 初始化均为重资源动作：openGauss 共享内存 ~3.5G、DM8 首启初始化数据 ~0.8G、
+    # Android / Flutter 下载解压数 GB……）统一经 sdk_gated_run 闸门限流：同时
+    # 在途最多 3 个（SDK_GATE_MAX），完成一个补位一个——不会多个重资源部署同时
+    # 抢内存与磁盘。
     # 初始化失败：FATAL + healthcheck 变红，不终止容器（重试幂等）。
     # ==========================================
     # 本波镜像内置组件拼入开始行（SDK 组件由 init-sdks.sh 扫描后逐个下发并各打

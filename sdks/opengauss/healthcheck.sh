@@ -7,7 +7,7 @@
 # 期间程序段为 STOPPED，由外层健康检查重试覆盖；初始化失败则本探针持续失败，
 # 是失败组件的持续信号。
 # -p 15433 与 supervisord 启动端口一致；gaussdb 依赖
-# LAPACKE 符号，gsql 仅需包内 lib（LD_LIBRARY_PATH，见 Dockerfile.base）。
+# LAPACKE 符号，gsql 仅需包内 lib（LD_LIBRARY_PATH，见 SDK.sh 的 gsql 命令入口）。
 # ==========================================
 set -euo pipefail
 

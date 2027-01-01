@@ -10,7 +10,7 @@
 
 镜像本体不含 Flutter / Android SDK / Gradle / Rust / apk-tools。这些组件走 **挂载式可扩展模式**：compose 将 `./sdks` 挂到容器 `/opt/sdks`，entrypoint **第三波** 启动时后台执行各 `SDK.sh`——首启自动下载部署（不阻塞 SSH/主服务），SDK 本体与缓存落在挂载目录内跨重建持久，一次性产物自动清理，版本更新/拆卸不触发镜像重建。
 
-内置数据库（PostgreSQL / MySQL / openGauss / KingbaseES / DM8）与 Redis 走同一机制：二进制在 Base 层，部署脚本在 `sdks/` 下，目录在即启用、首启自动初始化，数据默认落容器可写层（容器重建即清空，`docker restart` 保留）。
+内置数据库（PostgreSQL / MySQL / openGauss / KingbaseES / DM8）与 Redis 走同一机制：首启下载部署到挂载卷 `sdks/<目录>/sdk/`（安装包自动清理），目录在即启用、自动初始化，数据默认落容器可写层（容器重建即清空，`docker restart` 保留）。
 
 apt 安装清单（`sdks/apt-list/`）只需维护一个 `packages.txt`：支持声明第三方 apt 源、普通包名与版本锁定（默认包含 Claude Desktop 与 VS Code，数据与 MDM 文件清单见 `sdks/README.md`），容器启动时按需安装且已安装包自动跳过；安装包缓存在 `sdks/apt-list/cache/`，容器重建后重装不再重新下载。
 

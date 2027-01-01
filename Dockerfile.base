@@ -27,8 +27,9 @@ ARG CODEGRAPH_VERSION=v1.6.0
 # 运行期 playwright install 需写本目录会失败——浏览器版本管控统一走 Base 层重建。
 ENV GOLANG_VERSION=1.26.10
 # Flutter / Android SDK / Gradle / Rust / apk-tools 为挂载式 SDK 组件
-# （sdks/<name>/SDK.sh，entrypoint 第三波自动部署）；内置数据库与 Redis 同属挂载式
-# SDK，二进制装在最终镜像尾部各层，部署脚本同样在 sdks/。
+# （sdks/<name>/SDK.sh，entrypoint 第三波自动部署）；六个数据库（PostgreSQL /
+# MySQL / openGauss / KingbaseES / DM8 / Redis）同属挂载式 SDK，首启下载部署到
+# sdks/<name>/sdk/，镜像内只预建各库运行时系统账号。
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
     BUN_INSTALL=/opt/bun \
     GOPATH=/root/go
@@ -356,7 +357,7 @@ RUN sed -i 's/Components: main/Components: main non-free non-free-firmware/g' /e
         file \
         less \
         jq \
-        # 压缩/解压工具（zip/gz/7z/bzip2/zstd/rar）
+        # 压缩/解压工具（zip/gz/7z/bzip2/zstd/rar；libarchive-tools 提供 bsdtar）
         zip \
         unzip \
         gzip \
@@ -365,6 +366,7 @@ RUN sed -i 's/Components: main/Components: main non-free non-free-firmware/g' /e
         zstd \
         p7zip-full \
         unrar \
+        libarchive-tools \
         # 文件同步工具
         rsync \
         temurin-21-jdk \
@@ -582,267 +584,25 @@ RUN set -eux; \
     rm -f /tmp/radare2.deb; \
     r2 -v && rabin2 -v
 
-# === PostgreSQL 17（PGDG 官方仓库：本地开发数据库服务端 + psql 客户端）===
-# 必须装在最终镜像阶段：完整 apt 包按 Debian 布局落在 /usr/lib/postgresql/17/*，
-# 不在 builder→final 的 COPY 源路径里。独立尾部层：升级不失效其上任何既有层。
-# postinst 安装期会预建 main 集群（数据 /var/lib/postgresql/17/main + 配置
-# /etc/postgresql/17/main）：构建期紧跟清空数据目录，镜像按"零初始化状态"分发，
-# 首启由挂载式 SDK sdks/pg/SDK.sh 检测空数据目录统一补建并经 --pwfile 写入 DB_PASSWORD；
-# 判据 PG_VERSION 保证 docker restart 幂等跳过；已有数据卷不追溯。
-# 配置目录由 SDK.sh 删后重建。
-# 版本升级（如 17→18）需同步修改 base/supervisord.conf、sdks/pg/SDK.sh、
-# sdks/pg/healthcheck.sh 中硬编码的 17 版本路径。
-RUN set -eux; \
-    mkdir -p /etc/apt/keyrings; \
-    curl -fsSL --retry 3 https://www.postgresql.org/media/keys/ACCC4CF8.asc \
-        | gpg --dearmor -o /etc/apt/keyrings/pgdg.gpg; \
-    printf '%s\n' \
-        'Types: deb' \
-        'URIs: https://apt.postgresql.org/pub/repos/apt' \
-        'Suites: trixie-pgdg' \
-        'Components: main' \
-        'Signed-By: /etc/apt/keyrings/pgdg.gpg' \
-        > /etc/apt/sources.list.d/pgdg.sources; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        postgresql-17 postgresql-client-17; \
-    rm -rf /var/lib/postgresql/17/main; \
-    rm -rf /var/lib/apt/lists/*; \
-    /usr/lib/postgresql/17/bin/postgres --version; \
-    psql --version
-
-# === MySQL 8.4 LTS（Oracle 官方 apt 源 repo.mysql.com：本地开发数据库服务端 + mysql 客户端）===
-# 必须装在最终镜像阶段。独立尾部层，与 PGDG 层互不拖累缓存。
-# GPG key：RPM-GPG-KEY-mysql-2025（key ID B7B3B788A8D3785C，2027-10-21 到期，届时换上游新 key）。
-# debconf 预设空 root 密码（行尾空格即空值）+ noninteractive：否则 postinst 交互
-# 询问 root 密码卡死构建。postinst 安装期会初始化 /var/lib/mysql 并留下 /var/log/mysql/error.log：
-# 构建期紧跟一并清空，镜像按"零初始化状态"分发——首启由挂载式 SDK sdks/mysql/SDK.sh 检测空数据目录
-# 统一补建并写入 DB_PASSWORD（--initialize-insecure + 临时实例 ALTER USER）；判据
-# mysql/ 系统库目录保证 docker restart 幂等跳过；已有数据卷不追溯。
-# 包默认配置把错误日志写 /var/log/mysql/error.log（程序日志看不到），注释 log-error
-# 后 mysqld 默认落 console/stderr，由 supervisord 收进 /var/log/supervisor/mysql.log；
-# grep 断言是构建期门禁，Oracle 改配置布局即响亮失败。
-# 监听统一走 supervisord 命令行 --bind-address=0.0.0.0（命令行优先级最高，不依赖包配置布局）；
-# 对外暴露由 compose 端口映射控制，远程 TCP 用 root@'%'（同 DB_PASSWORD，SDK.sh 首启创建），
-# root@localhost 仅回环。
-RUN set -eux; \
-    mkdir -p /etc/apt/keyrings; \
-    curl -fsSL --retry 3 https://repo.mysql.com/RPM-GPG-KEY-mysql-2025 \
-        | gpg --dearmor -o /etc/apt/keyrings/mysql.gpg; \
-    echo 'deb [signed-by=/etc/apt/keyrings/mysql.gpg] http://repo.mysql.com/apt/debian trixie mysql-8.4-lts mysql-tools' \
-        > /etc/apt/sources.list.d/mysql.list; \
-    apt-get update; \
-    echo 'mysql-community-server mysql-community-server/root-pass password ' | debconf-set-selections; \
-    echo 'mysql-community-server mysql-community-server/re-root-pass password ' | debconf-set-selections; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        mysql-community-server mysql-client; \
-    find /var/lib/mysql -mindepth 1 -delete; \
-    rm -f /var/log/mysql/error.log; \
-    sed -i 's/^[[:space:]]*log-error/# &/' /etc/mysql/mysql.conf.d/mysqld.cnf; \
-    grep -q '^#.*log-error' /etc/mysql/mysql.conf.d/mysqld.cnf; \
-    mkdir -p /var/run/mysqld; \
-    chown mysql:mysql /var/lib/mysql /var/run/mysqld; \
-    rm -rf /var/lib/apt/lists/*; \
-    mysqld --version; \
-    mysql --version
-
-# === openGauss 7.0.0 LTS（华为 GaussDB 开源版：本地开发数据库服务端 + gsql 客户端）===
-# 必须装在最终镜像阶段。独立尾部层，与 PGDG/MySQL 层互不拖累缓存。
-# GaussDB 企业版无公开安装包，免费可得的最完整版本即开源 openGauss（Mulan PSL v2）
-# 7.0.0 LTS（2026-09 发布，维护至 2029-09-30）；取企业版 All 包（OM/CM/Server/
-# upgrade_sql 全量），展开其中的 Server 子包（完整 server 工具集，含 gs_probackup/
-# gs_dbmind/gs_basebackup 等），OM/CM 原包保留在 packages/ 仅作完整分发——二者为
-# openEuler/CentOS 集群部署工具，容器单机不可运行。
-# 平台取 CentOS 7.6 构建：GLIBC_2.17 基线最低，向前兼容（trixie glibc 2.41，ldd 零缺失）。
-# Debian 13 适配：
-#   - liblapacke：gaussdb 硬需 LAPACKE_* 符号，Debian 的 openblas 不含 LAPACKE 层
-#     （CentOS 的含），运行期经 supervisord/SDK.sh 以 LD_PRELOAD 注入；
-#   - ncurses5/tinfo5/edit.so.0/readline.so.6 为 CentOS 时代 SONAME，软链至
-#     Debian 13 对应新 SONAME（符号集超集，向前兼容）；
-#   - libaio.so.1 同为 CentOS 时代 SONAME：libaio1t64 的库文件名是 libaio.so.1t64
-#     （导出符号版本仍为 LIBAIO_0.1/0.4），软链补齐；
-#   - 包内自带旧 libstdc++ 会反向拖累系统 libicu 加载（GLIBCXX_3.4.30 报错），
-#     替换为指向系统 libstdc++ 的软链；
-#   - libodbc2：dblink.so 硬依赖 unixODBC（官方 openEuler/CentOS 环境自带，
-#     Debian 需显式安装）；缺失后果：B 兼容库首连时 dolphin 插件
-#     自动 create extension dblink 即 FATAL，整库不可用（A/C/PG 模式正常，
-#     但 CREATE EXTENSION dblink 同样装不上）；构建期 ldd 门禁防 apt 列表回归。
-# 已知缺口（冷门插件，显式启用才报错，Debian 无对应包）：
-# chparser.so 缺 libscws.so.1（中文分词）、spqplugin.so 缺 libxerces-c-3.1.so、
-# libaws-cpp-sdk-* 缺 libcrypto.so.10（S3 归档备份）。
-# omm 为镜像预建系统账号（gaussdb 拒绝 root 运行）；数据目录 /var/lib/opengauss/data
-# 随镜像留空，运行期挂空卷/首启时由挂载式 SDK sdks/opengauss/SDK.sh 检测补建（判据 PG_VERSION）。
-# 版本升级（7.0.0→8.x）需同步修改本段下载 URL 与 sha256；安装路径固定 /opt/opengauss
-# 不带版本号，supervisord/entrypoint/compose 无需变更。
-RUN set -eux; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        libaio1t64 bzip2 libedit2 libncurses6 libreadline8t64 libopenblas0-pthread liblapacke libnuma1 liblz4-1 libxml2 libodbc2; \
-    curl -fsSL --retry 3 -o /tmp/openGauss-All.tar.gz \
-        "https://opengauss.obs.cn-south-1.myhuaweicloud.com/7.0.0/CentOS7/x86/openGauss-All-7.0.0-CentOS7-x86_64.tar.gz"; \
-    echo "88bdb16ac28c8eedea69ca6e973566a0835fe04dc38f1c02d941c6fb8d1463c3  /tmp/openGauss-All.tar.gz" | sha256sum -c -; \
-    mkdir -p /tmp/ogpkg /opt/opengauss/packages; \
-    tar -xzf /tmp/openGauss-All.tar.gz -C /tmp/ogpkg; \
-    tar -xjf "/tmp/ogpkg/openGauss-Server-7.0.0-CentOS7-x86_64.tar.bz2" -C /opt/opengauss; \
-    mv /tmp/ogpkg/* /opt/opengauss/packages/; \
-    rm -rf /tmp/ogpkg /tmp/openGauss-All.tar.gz; \
-    ln -sf libncurses.so.6 /usr/lib/x86_64-linux-gnu/libncurses.so.5; \
-    ln -sf libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5; \
-    ln -sf libedit.so.2 /usr/lib/x86_64-linux-gnu/libedit.so.0; \
-    ln -sf libreadline.so.8 /usr/lib/x86_64-linux-gnu/libreadline.so.6; \
-    ln -sf libaio.so.1t64 /usr/lib/x86_64-linux-gnu/libaio.so.1; \
-    rm /opt/opengauss/lib/libstdc++.so.6; \
-    ln -s /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /opt/opengauss/lib/libstdc++.so.6; \
-    useradd -r -m -U -d /var/lib/opengauss -s /bin/bash omm; \
-    mkdir -p /var/lib/opengauss/data; \
-    chown -R omm:omm /var/lib/opengauss /opt/opengauss; \
-    su -s /bin/bash omm -c 'LD_LIBRARY_PATH=/opt/opengauss/lib:/opt/opengauss/lib/postgresql LD_PRELOAD=liblapacke.so.3 /opt/opengauss/bin/gaussdb --version' \
-        | grep -q "openGauss 7.0.0"; \
-    LD_LIBRARY_PATH=/opt/opengauss/lib:/opt/opengauss/lib/postgresql \
-        ldd /opt/opengauss/lib/postgresql/dblink.so | grep -q 'libodbc.so.2 => /'; \
-    rm -rf /var/lib/apt/lists/*
-
-# === KingbaseES V9R2C16（人大金仓：本地开发数据库服务端 + ksql 客户端）===
-# 必须装在最终镜像阶段（DEB 布局落 /opt/Kingbase/ES/Server）。独立尾部层，
-# 与 PGDG/MySQL/openGauss 层互不拖累缓存。
-# 介质取官方 DEB 精简包（仅数据库主体 176M；ISO 全量包 2.7G 含 Java 安装器与本
-# 项目用不到的驱动/工具集，Docker 镜像 tar 为独立容器部署形态均不取）：官网下载
-# 中心（需登录）背后为阿里云 OSS 公开桶，带官网 Referer 头即可匿名拉取（裸请求
-# 偶发 403 为 OSS 防刷限流，--retry-all-errors 覆盖）。V9R2C16（Oracle 兼容版，
-# 2026-08-31 构建）自带 license 四种 dbmode 全开（oracle/mysql/postgresql/
-# sqlserver），initdb -m 可选。
-# Debian 13 适配：
-#   - DEB control 无 Depends 声明，dpkg -i 零依赖解析；二进制 ldd 零缺失、
-#     rpath 自足，无需 LD_PRELOAD/LD_LIBRARY_PATH/SONAME 软链任何适配。
-#   - preinst 硬性检查 zh_CN.UTF-8 locale（缺失即 exit 1，构建期门禁）：依赖
-#     上方运行时依赖层的 locale-gen zh_CN.UTF-8（本层必须位于其后）。
-#   - preinst 自动 useradd kingbase（kingbase 二进制拒绝 root 运行）。
-#   - postinst 环境变量定制：INIT_DATA=0 跳过 initdb（数据初始化归挂载式 SDK
-#     sdks/kingbase/SDK.sh 首启，与 PG/MySQL/openGauss 同构）；KINGBASE_INSTALL_SERVICE=0 跳过
-#     systemd 服务注册（容器内无 systemd，postinst 的 systemctl 必失败）。
-#   - postinst 默认往 /home/kingbase/.kingbase_profile 写 export
-#     KINGBASE_PASSWORD=12345678ab（弱密码）并 source 进 .bash_profile：既是安全
-#     隐患又与各库统一 DB_PASSWORD 机制冲突，构建期删除该行（PATH 等其余行保留）。
-# 自带 license.dat（Server/bin/license.dat）：180 天浮动试用授权（浮动基准日期
-# =license 首次加载起算，每个新容器满额 180 天），开发测试场景等效永久可用；
-# 需正式授权时官网申请 license.dat 挂载覆盖该文件即可。
-# 数据目录 /var/lib/kingbase/data 构建期留空，镜像按"零初始化状态"分发——首启
-# 由挂载式 SDK sdks/kingbase/SDK.sh 检测空数据目录统一补建（判据 SYS_VERSION，
-# initdb 产物，对应 PostgreSQL 的 PG_VERSION）。ksql 密码环境变量为 KINGBASE_PASSWORD（不认 PGPASSWORD）。
-# 版本升级（如 C016→C0xx）需同步修改本段下载 URL 与 sha256；安装路径固定
-# /opt/Kingbase/ES 不带版本号，supervisord/entrypoint/compose 无需变更。
-RUN set -eux; \
-    curl -fsSL --retry 5 --retry-all-errors -e "https://www.kingbase.com.cn/" \
-        -o /tmp/kingbase-server.deb \
-        "https://kingbase.oss-cn-beijing.aliyuncs.com/upload/KESV9-baseline/oracle/V009R002C016/deb%E7%B2%BE%E7%AE%80%E5%8C%85/KingbaseES-Server-V009R002-C016B0006.amd64.deb"; \
-    echo "35c2c14ed538297ffc4c1de30eaa758d3d2045cd2e4f8abb8949579253d37147  /tmp/kingbase-server.deb" | sha256sum -c -; \
-    INIT_DATA=0 KINGBASE_INSTALL_SERVICE=0 KINGBASE_AUTO_START=0 \
-        dpkg -i /tmp/kingbase-server.deb; \
-    rm -f /tmp/kingbase-server.deb; \
-    sed -i '/^export KINGBASE_PASSWORD=/d' /home/kingbase/.kingbase_profile; \
-    mkdir -p /var/lib/kingbase/data; \
-    chown -R kingbase:kingbase /var/lib/kingbase; \
-    su -s /bin/bash kingbase -c '/opt/Kingbase/ES/Server/bin/kingbase -V' \
-        | grep -q "V009R002C016"; \
-    rm -rf /var/lib/apt/lists/*
-
-# === DM8（达梦 DM V8：本地开发数据库服务端 + disql 客户端）===
-# 必须装在最终镜像阶段（安装布局落 /opt/dmdbms）。独立尾部层，与
-# PGDG/MySQL/openGauss/KingbaseES 层互不拖累缓存。
-# 介质取 eco/adapter 渠道 Ubuntu 22.04 x86_64 构建包（zip 内含 ISO，ISO 内含
-# DMInstall.bin 官方安装器）。官方直链 download.dameng.com 对海外机房 IP 返回 403，
-# 故经本仓库 Release（tag No，公开）转存同源介质，sha 与官方逐字节一致
-# （下方 sha256sum -c 门禁把关内容）。
-# 构建环境 glibc 2.35 / OpenSSL 3.5，不高于 Debian 13 的 2.41，trixie-slim
-# ldd 全解析零适配。
-# —— 强装（force-install）补丁 ——
-# 此 20260817 构建的 libdmdpi.so 含无条件 AVX-512 指令（vcvtusi2sd），安装器解压后的
-# disql() shell 探针（脚本 561-577 行定义、697 行调用）一执行 disql help 即 SIGILL（exit 132），
-# 无 AVX-512 的 CPU 上无法通过。探针只作门禁：安装动作本身（GLIBC/HARDWARE 均为文本级
-# 检查 + 内嵌 JRE 纯文件拷贝）不执行任何达梦原生码。故对两处探针调用做 sed 同行替换为
-# true（不改行数——makeself skip=761 的 payload 偏移依赖行号）。补丁门禁：替换前探针
-# 行数必须恰为 2、替换后必须为 0，上游脚本改版即响亮失败。
-# —— CI 不执行任何达梦二进制 ——
-# 版本门禁不用 dmserver -v（CI 上 SIGILL；且版本串运行时计算、安装树无明文可 grep），
-# 改为钉死关键二进制 sha256：dmserver + libdmdpi.so，升级换介质须同步换此二值。
-# —— 运行时 AVX-512 契约 ——
-# 镜像可装，但 dmserver/dminit/disql 运行均要求 AVX-512 CPU：挂载式 SDK
-# sdks/dm/SDK.sh 开头有 /proc/cpuinfo 门禁，不满足时 FATAL 不拉起、容器不终止
-# （其余服务不受影响）。
-# 静默安装（安装器内嵌 JRE，无需系统 java）：
-#   - INSTALL_TYPE=1 仅服务器组件（0 全量另含 dem 管理平台等，容器开发场景无用）
-#   - INIT_DB=N 数据初始化归挂载式 SDK sdks/dm/SDK.sh 首启（各库同构，镜像按"零初始化状态"分发）
-#   - INSTALL_PATH=/opt/dmdbms 官方约定路径不带版本号，升级换介质即可，
-#     supervisord/entrypoint/compose 无需变更
-#   - dmdba 为本层预建系统账号（home /var/lib/dm8 即数据卷根）；安装器要求
-#     安装路径 dmdba 可写，故预建 /opt/dmdbms 并 chown 后以 runuser 直跑
-#   - 安装器收尾提示 root 执行 root_installer.sh（注册 systemd 服务）：容器内
-#     无 systemd，跳过——dmserver 由 supervisord 托管（base/supervisord.conf）
-# 裁剪：doc（76M PDF 手册）/ uninstall（46M，镜像层不可变、卸载无意义）/
-# samples（1.2M）非运行必需，构建期删除；drivers（各语言连接驱动 450M）与
-# include（C 开发 SDK 400M）保留，连库开发直接可用。
-# 授权：无 dm.key 时用内置试用授权（"License will expire on 2027-07-07"），
-# 正式授权将 dm.key 挂载覆盖 /opt/dmdbms/bin/dm.key 即可。
-# 数据目录 /var/lib/dm8/data 构建期留空，首启由挂载式 SDK sdks/dm/SDK.sh 检测补建（判据
-# dm.ctl）；连接串 disql 'SYSDBA/"$DB_PASSWORD"@host:15236'（密码含 @ 等字符
-# 须整体双引号，disql 语义）。
-# 版本升级流程：官网下载新介质并校验 sha → `gh release upload No <新zip> --clobber`
-# 转存 → 重新核对探针补丁（行数门禁）→ 改本段下载 URL、zip sha256 与两个二进制
-# sha256 门禁。
-RUN set -eux; \
-    apt-get update; \
-    DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libarchive-tools; \
-    curl -fsSL --retry 5 --retry-all-errors \
-        -o /tmp/dm8.zip \
-        "https://github.com/zhongruan0522/Cloud-Development/releases/download/No/dm_x86_Ubuntu22_64.zip"; \
-    echo "18103060e2223ea5054a8f82fea14f5289fa3ce994a1bb4b6461b175bc687bca  /tmp/dm8.zip" | sha256sum -c -; \
-    unzip -q /tmp/dm8.zip -d /tmp/dm8iso dm8_20260817_x86_Ubuntu22_64.iso; \
-    bsdtar -xf /tmp/dm8iso/dm8_20260817_x86_Ubuntu22_64.iso -C /tmp/dm8iso DMInstall.bin; \
-    chmod 755 /tmp/dm8iso/DMInstall.bin; \
-    DM_PROBE_COUNT=$(grep -c '"$TMP_DIR_INSTALL_PATH/source/bin/disql" help' /tmp/dm8iso/DMInstall.bin); \
-    [ "${DM_PROBE_COUNT}" = "2" ] || { echo "FATAL: DM 安装器 disql 探针行数=${DM_PROBE_COUNT}（期望 2），上游脚本改版，强装补丁需重新适配" >&2; exit 1; }; \
-    sed -i 's|"$TMP_DIR_INSTALL_PATH/source/bin/disql" help|true|g' /tmp/dm8iso/DMInstall.bin; \
-    ! grep -q '"$TMP_DIR_INSTALL_PATH/source/bin/disql" help' /tmp/dm8iso/DMInstall.bin; \
-    useradd -r -m -U -d /var/lib/dm8 -s /bin/bash dmdba; \
-    mkdir -p /opt/dmdbms /var/lib/dm8/data; \
-    chown dmdba:dmdba /opt/dmdbms /var/lib/dm8; \
-    printf '%s\n' \
-        '<?xml version="1.0"?>' \
-        '<DATABASE>' \
-        '<LANGUAGE>EN</LANGUAGE>' \
-        '<TIME_ZONE>+08:00</TIME_ZONE>' \
-        '<KEY></KEY>' \
-        '<INSTALL_TYPE>1</INSTALL_TYPE>' \
-        '<INSTALL_PATH>/opt/dmdbms</INSTALL_PATH>' \
-        '<INIT_DB>N</INIT_DB>' \
-        '</DATABASE>' > /tmp/dm_install.properties; \
-    chown dmdba:dmdba /tmp/dm_install.properties; \
-    runuser -u dmdba -- /tmp/dm8iso/DMInstall.bin -q /tmp/dm_install.properties; \
-    rm -rf /opt/dmdbms/doc /opt/dmdbms/uninstall /opt/dmdbms/samples /opt/dmdbms/uninstall.sh \
-        /tmp/dm8.zip /tmp/dm8iso /tmp/dm_install.properties; \
-    chown -R dmdba:dmdba /opt/dmdbms /var/lib/dm8; \
-    echo "8316bfb6f0a971db7e1a9f5634644ac39d1a685eed30d7b5f6a7609ca917c506  /opt/dmdbms/bin/dmserver" | sha256sum -c -; \
-    echo "9c1690e8c8dbfeaa7456a1796f75f35e5650ff983a72f7b2e5bfa809ac404c98  /opt/dmdbms/bin/libdmdpi.so" | sha256sum -c -; \
-    rm -rf /var/lib/apt/lists/*
-
-# === Redis 7（Debian 仓库：本地缓存/数据库服务端 + redis-cli 客户端）===
-# 必须装在最终镜像阶段。独立尾部层，与 PGDG/MySQL/openGauss/KingbaseES/DM8 层
-# 互不拖累缓存。
-# trixie-slim 自带 /usr/sbin/policy-rc.d（返回 101），包 postinst 的自启服务
-# 调用在构建期被拒绝，不会拉起 redis 进程。
-# redis-tools（redis-cli）为 redis-server 的依赖，一并安装。
-# 数据目录 /var/lib/redis 随镜像留空：密码每次启动由挂载式 SDK sdks/redis/SDK.sh
-# 写入包配置后经 supervisorctl 拉起，运行形态（前台、监听全部接口、日志经 supervisord
-# 落程序日志 redis.log）由 base/supervisord.conf 的 [program:redis] 命令行覆盖；数据默认落
-# 容器可写层（容器重建即全新，docker restart 保留）。
-# 版本随 Debian 仓库滚动（trixie 当前 8.0.2），下方门禁钉死大版本；
-# 密码行与 ACL 用户行由 SDK.sh 每次启动删后重写，不依赖包配置版本。
-RUN set -eux; \
-apt-get update; \
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends redis-server; \
-rm -rf /var/lib/apt/lists/*; \
-redis-server --version | grep -q 'v=8\.'; \
-redis-cli --version
+# === 数据库运行时系统账号（PostgreSQL / MySQL / openGauss / KingbaseES / DM8 / Redis）===
+# 六个数据库的二进制与安装介质不在镜像内：各库由挂载式 SDK（sdks/<name>/SDK.sh）
+# 首启下载并部署到 /opt/sdks/<name>/sdk/，初始化与拉起同由 SDK 负责（见
+# sdks/README.md）。镜像只预建各库运行所需系统账号——supervisord 加载配置时即
+# 校验各 [program:x] 段的 user=（pwd.getpwnam），账号必须在 supervisord 启动前
+# 存在，且各数据库服务端拒绝以 root 运行。家目录即各库数据卷根，由 SDK 首启
+# 建库；账号以 --system 创建（系统账号段，不占用 1000 号段的常见宿主登录用户）。
+RUN useradd --system --user-group --no-create-home --home-dir /var/lib/postgresql --shell /bin/bash postgres \
+ && useradd --system --user-group --no-create-home --home-dir /var/lib/mysql --shell /bin/false mysql \
+ && useradd --system --user-group --no-create-home --home-dir /var/lib/opengauss --shell /bin/bash omm \
+ && useradd --system --user-group --no-create-home --home-dir /var/lib/kingbase --shell /bin/bash kingbase \
+ && useradd --system --user-group --no-create-home --home-dir /var/lib/dm8 --shell /bin/bash dmdba \
+ && useradd --system --user-group --no-create-home --home-dir /var/lib/redis --shell /bin/false redis \
+ && install -d -o postgres -g postgres -m 0755 /var/lib/postgresql \
+ && install -d -o mysql -g mysql -m 0755 /var/lib/mysql \
+ && install -d -o omm -g omm -m 0755 /var/lib/opengauss \
+ && install -d -o kingbase -g kingbase -m 0755 /var/lib/kingbase \
+ && install -d -o dmdba -g dmdba -m 0755 /var/lib/dm8 \
+ && install -d -o redis -g redis -m 0755 /var/lib/redis
 
 # 主账号加入 docker 组：DinD dockerd 拉起后 /var/run/docker.sock 属 root:docker 且
 # 0660，需组成员身份才能使用 docker CLI（Hyperframes doctor "Docker running" 检查
