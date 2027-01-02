@@ -19,7 +19,6 @@ ARG EAS_CLI_VERSION=24.13.0
 ARG ELECTRON_VERSION=41.7.1
 ARG BUN_VERSION=1.3.14
 ARG PNPM_VERSION=12.11.2
-ARG CODEGRAPH_VERSION=v1.6.0
 
 # Playwright 浏览器装 /opt/ms-playwright 系统路径（非默认 ~/.cache/ms-playwright）：
 # 浏览器是只读共享资产（运行期 chromium 的 user-data 落 /tmp，不写浏览器目录），
@@ -217,45 +216,6 @@ RUN mkdir -p "${PLAYWRIGHT_BROWSERS_PATH}" \
        } \
     && make_headless_shell_shim "${chromium_install_dir}" "$(extract_plan_field 'Chrome Headless Shell' 'Install location')"
 
-# CodeGraph（代码知识图谱 CLI + MCP 服务器，源码见 参考项目/codegraph）
-# 自包含 bundle：内置官方 Node 24 运行时（node:sqlite + tree-sitter wasm），零原生依赖、
-# 零编译，不依赖系统 Node，trixie glibc 直接可跑。归 Base 层：CLI 工具类组件。
-# 系统级安装，保证所有用户（root/主账号）与所有终端 Shell（登录/非登录/非交互脚本）
-# 都能直接使用 codegraph：
-#   - bundle 本体 → /opt/codegraph（versions/<v>/ + current 软链），随 /opt 整体 COPY 进最终镜像；
-#   - 命令入口   → /usr/local/bin/codegraph 软链。/usr/local/bin 同时存在于镜像 ENV PATH、
-#     Debian /etc/profile 登录 Shell PATH 和 PAM 会话默认 PATH 中，任何用户任何 Shell
-#     都能解析到，无需改动任何 PATH 配置。
-# 安装参数约束：
-#   1. install.sh 默认装 ~/.codegraph 并软链 ~/.local/bin，均为单用户路径且不在镜像
-#      PATH 上；用 CODEGRAPH_INSTALL_DIR / CODEGRAPH_BIN_DIR 覆盖为系统级路径。
-#   2. install.sh 的 BIN_DIR 软链直指 versions/<v>/bin/codegraph，而 `codegraph upgrade`
-#      重跑 install.sh 时会 prune 掉旧 versions/<v>，直链随之失效。入口统一经
-#      /opt/codegraph/current/bin/codegraph 间接引用：升级只重指 current，入口始终有效
-#      （launcher 自带 readlink 循环，链式软链可正确解析到真实 bundle 目录）。
-#   3. 版本经 ARG 锁定：install.sh 默认走 GitHub releases/latest 重定向解析 latest，
-#      构建不可复现且受 API 限流影响。
-#   4. 最终镜像设 CODEGRAPH_NO_UPDATE_CHECK=1（见下方 final stage）：root 对 /opt 有写权，
-#      `codegraph upgrade` 会就地改写 bundle 并绕过镜像版本管控；版本升级只走 Base 层重建。
-# 版本升级方式：改 ARG CODEGRAPH_VERSION 后推送，由 build-base.yml 重建并级联上层。
-# 遥测默认开启，用户可 `codegraph telemetry off` 或设 CODEGRAPH_TELEMETRY=0（用户级）。
-RUN set -eux; \
-    curl -fsSL --retry 3 "https://raw.githubusercontent.com/colbymchenry/codegraph/main/install.sh" -o /tmp/codegraph-install.sh; \
-    CODEGRAPH_VERSION="${CODEGRAPH_VERSION}" \
-      CODEGRAPH_INSTALL_DIR=/opt/codegraph \
-      CODEGRAPH_BIN_DIR=/usr/local/bin \
-      sh /tmp/codegraph-install.sh; \
-    rm -f /tmp/codegraph-install.sh; \
-    ln -sfn /opt/codegraph/current/bin/codegraph /usr/local/bin/codegraph; \
-    /usr/local/bin/codegraph --version
-
-# Hyperframes CLI（AI 视频生成 CLI，npm 分发，版本经 ARG 锁定，升级改 ARG 后推送重建）。
-# 位于 builder 层序末尾：本层变更不失效其上的 Playwright 浏览器、Electron 缓存等重层。
-# 运行期自更新由 final stage 的 HYPERFRAMES_NO_UPDATE_CHECK=1 关闭（见下）。
-ARG HYPERFRAMES_VERSION=0.8.157
-RUN npm install -g hyperframes@${HYPERFRAMES_VERSION} \
-    && hyperframes --version
-
 # ---
 # 阶段 2.5：下载 mihomo（Clash 内核）
 # ---
@@ -407,19 +367,6 @@ RUN sed -i 's/Components: main/Components: main non-free non-free-firmware/g' /e
     && rm -rf /var/lib/apt/lists/*
 # 上述 GUI 运行库供 headless 渲染与经宿主机 X11 显示的图形程序共用。
 
-# Chromium（Debian 官方仓库）
-# 用途：
-# - Hyperframes CLI doctor "Chrome" 检查项与本地渲染（构建期门禁，缺失即构建失败，
-#   见下方 doctor 断言层）；hyperframes 经 which chromium / HYPERFRAMES_BROWSER_PATH 探测；
-# - 支持 --load-extension，真实浏览器验证同源可用。
-# 必须装在最终镜像阶段：完整 apt 包（/usr/bin/chromium + 桌面项），无法单二进制搬运。
-# 归 Base 层：hyperframes 运行时依赖，headless 渲染必需。
-COPY base/chromium-browser.sh /usr/local/bin/chromium-browser
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends chromium \
-    && chmod +x /usr/local/bin/chromium-browser \
-    && rm -rf /var/lib/apt/lists/* \
-    && /usr/local/bin/chromium-browser --version
 # Docker CE（DinD 模式）
 RUN curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /usr/share/keyrings/docker.gpg \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/docker.gpg] https://download.docker.com/linux/debian trixie stable" \
@@ -456,19 +403,6 @@ ENV PNPM_HOME="/opt/pnpm" \
     EDITOR=vim \
     PIP_BREAK_SYSTEM_PACKAGES=1 \
     HOME=/root
-
-# CodeGraph：关闭后台升级检测（builder 阶段系统级安装，见上方注释）。
-# 更新提示会注入 MCP instructions，诱导容器内 agent/用户跑 `codegraph upgrade` 就地改写
-# /opt/codegraph（root 有写权），绕过镜像版本管控；版本升级统一走 Base 层重建。
-# 需要时用户可临时 export CODEGRAPH_NO_UPDATE_CHECK= 覆盖。
-ENV CODEGRAPH_NO_UPDATE_CHECK=1
-
-# Hyperframes：关闭运行期更新检测与后台自更新；版本升级统一走 Base 层重建。
-# HYPERFRAMES_BROWSER_PATH 指向包装器而非 /usr/bin/chromium：包装器对所有账号统一追加
-# --no-sandbox --test-type（Chromium 拒绝以 root + 默认沙箱启动；普通账号的默认沙箱
-# 依赖宿主机放行非特权用户命名空间，Debian 的 chromium 不带 setuid 辅助程序）。
-ENV HYPERFRAMES_NO_UPDATE_CHECK=1 \
-    HYPERFRAMES_BROWSER_PATH=/usr/local/bin/chromium-browser
 
 # 主账号 development：镜像预建的普通用户。SSH 登录、openchamber / magpie 与各 Agent 以它
 # 运行，免密 sudo 取 root；容器引导、supervisord、sshd、dockerd 与各数据库仍是 root。
@@ -537,39 +471,13 @@ COPY --chmod=755 base/healthcheck.sh /usr/local/bin/healthcheck.sh
 COPY --chmod=755 base/init-clash.sh /usr/local/bin/init-clash.sh
 COPY base/supervisord.conf /etc/supervisor/supervisord.conf
 
-# === FFmpeg（Hyperframes CLI doctor 必需项，通用音视频转码工具，含 ffprobe）===
-# 独立层置于层序尾部：本层新增/升级不失效其上 Chromium、Docker CE、Go/Python 预热等
-# 既有层。libgomp1 为 whisper-cli（下一层）与 torch 的运行时依赖。
+# === FFmpeg（通用音视频转码工具，含 ffprobe）===
+# 独立层置于层序尾部：本层新增/升级不失效其上 Docker CE、Go/Python 预热等
+# 既有层。libgomp1 为常见编译型 Python 轮子（OpenBLAS/onnxruntime 等）的运行时依赖。
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ffmpeg libgomp1 \
     && rm -rf /var/lib/apt/lists/* \
     && ffmpeg -version | head -n1
-
-# === whisper.cpp（whisper-cli，Hyperframes CLI doctor 检查项）===
-# 转录模型不预置（首次使用按需下载，doctor 只检查二进制存在性）。
-# GGML_NATIVE=OFF 使二进制不绑定构建机 CPU 指令集；BUILD_SHARED_LIBS=OFF 产出
-# 自包含静态二进制，免搬运 libggml 动态库。版本经 ARG 锁定，升级走 Base 层重建。
-ARG WHISPER_CPP_VERSION=v1.9.4
-RUN git clone --depth 1 --branch "${WHISPER_CPP_VERSION}" https://github.com/ggml-org/whisper.cpp /tmp/whisper.cpp \
-    && cmake -S /tmp/whisper.cpp -B /tmp/whisper.cpp/build -DCMAKE_BUILD_TYPE=Release -DGGML_NATIVE=OFF -DBUILD_SHARED_LIBS=OFF \
-    && cmake --build /tmp/whisper.cpp/build --config Release -j"$(nproc)" --target whisper-cli \
-    && cp /tmp/whisper.cpp/build/bin/whisper-cli /usr/local/bin/whisper-cli \
-    && rm -rf /tmp/whisper.cpp \
-    && whisper-cli --help > /dev/null
-
-# === Hyperframes CLI 环境自检（构建期门禁，检查失败即构建失败）===
-# `doctor --json` 恒以 0 退出，必须按 checks 内容断言。整体 ok 还含两类运行时状态，
-# 构建期无从满足、不在断言范围：
-#   - "Docker running"：构建期无 dockerd，容器运行期经 ENABLE_DOCKERD=1 或
-#     supervisorctl start dockerd 拉起；
-#   - "/dev/shm"：docker run 默认 64MB，需运行时 shm-size ≥ 256MB
-#     （docker-compose.yml 已设 2gb）。
-RUN hyperframes doctor --json > /tmp/hyperframes-doctor.json \
-    && jq -r '.checks[] | "\(.ok)  \(.name): \(.detail)"' /tmp/hyperframes-doctor.json \
-    && failed="$(jq '[.checks[] | select(.name | IN("Version","Node.js","CPU","Memory","Disk","Frames cache","Archive extractor","Environment","whisper-cpp","TTS (Kokoro)","BGM (MusicGen)","FFmpeg","FFprobe","Chrome","Docker")) | select(.ok | not)] | length' /tmp/hyperframes-doctor.json)" \
-    && echo "hyperframes doctor failed checks: ${failed}" \
-    && [ "${failed}" -eq 0 ] \
-    && rm -f /tmp/hyperframes-doctor.json
 
 # === radare2（逆向 CLI 工具链：r2 / rabin2 等）===
 # 必须装在最终镜像阶段：radare2 是完整 apt 包（/usr/bin/r2、/usr/lib/radare2/* 等，
@@ -605,8 +513,7 @@ RUN useradd --system --user-group --no-create-home --home-dir /var/lib/postgresq
  && install -d -o redis -g redis -m 0755 /var/lib/redis
 
 # 主账号加入 docker 组：DinD dockerd 拉起后 /var/run/docker.sock 属 root:docker 且
-# 0660，需组成员身份才能使用 docker CLI（Hyperframes doctor "Docker running" 检查
-# 同此依赖）。组由上方 docker-ce 包安装时创建，故在镜像尾部加入。
+# 0660，需组成员身份才能使用 docker CLI。组由上方 docker-ce 包安装时创建，故在镜像尾部加入。
 RUN usermod -aG docker development
 
 WORKDIR /workspace
