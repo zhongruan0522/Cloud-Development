@@ -23,11 +23,9 @@
 # 当前顺序（自上而下，父→子）：
 #   1. Claude Code    ← npm，版本锁定，仅手动更新（最低频，居父端）
 #   2. Codex          ← npm，中频
-#   3. codex-security ← npm，高频（0.x 早期阶段，迭代极快），与 Codex 同族相邻（两件套）
-#   4. Antigravity    ← 官方清单最新版二进制直装，高频（1.x 早期阶段）
-#   5. opencode       ← npm，最高频（用户感知最强的小版本迭代）
-#   6. openchamber    ← pnpm，最高频（与 opencode 同频发布，且运行时托管 opencode 进程）
-#   7. magpie         ← 官方静态 CLI/Web 二进制直装，不参与自动更新与通知（排最底，不影响上层缓存）
+#   3. opencode       ← npm，最高频（用户感知最强的小版本迭代）
+#   4. openchamber    ← pnpm，最高频（与 opencode 同频发布，且运行时托管 opencode 进程）
+#   5. magpie         ← 官方静态 CLI/Web 二进制直装，不参与自动更新与通知（排最底，不影响上层缓存）
 #
 # 各 npm 包独立成层：单个包升级只重建自己一层，不影响其他包缓存。
 
@@ -37,8 +35,6 @@ FROM ${BASE_IMAGE}
 ARG OPENCODE_VERSION=latest
 ARG CODEX_VERSION=latest
 ARG CLAUDE_CODE_VERSION=2.1.347
-ARG CODEX_SECURITY_VERSION=latest
-ARG ANTIGRAVITY_VERSION=latest
 ARG OPENCHAMBER_VERSION=latest
 
 # === 1. Claude Code（npm，版本锁定）===
@@ -57,39 +53,7 @@ RUN npm install -g @anthropic-ai/claude-code@${CLAUDE_CODE_VERSION} \
 RUN npm install -g @openai/codex@${CODEX_VERSION} \
     && npm cache clean --force
 
-# === 3. codex-security（npm，高频）===
-# OpenAI Codex Security CLI，仅 npm 分发：https://www.npmjs.com/package/@openai/codex-security
-RUN npm install -g @openai/codex-security@${CODEX_SECURITY_VERSION} \
-    && npm cache clean --force
-
-# === 4. Antigravity CLI（agy，官方清单直装，高频）===
-# 安装流程等价官方 bootstrapper（curl -fsSL https://antigravity.google/cli/install.sh | bash）：
-# 清单 → 下载 → SHA512 校验 → 落盘 /usr/local/bin/agy。
-# - 无历史版本可锁：manifests/linux_<arch>.json 永远只返回最新版（version/url/sha512），
-#   ARG 仅作缓存 key（CI 每次构建前实时查清单传入），使 agy 自身升级能失效本层；
-#   构建期清单比 ARG 新时告警后照装最新版（元数据由下轮 check-update 对齐）。
-# - GCS 下载链路存在 403/200 交替抖动，必须 --retry-all-errors 才能稳定下载。
-# - 包内是单个二进制 antigravity，安装+清理必须同一 RUN 完成以回收空间。
-RUN set -eux \
-    && AGY_ARCH="$(dpkg --print-architecture)" \
-    && case "${AGY_ARCH}" in amd64|arm64) ;; *) echo "Unsupported Antigravity CLI architecture: ${AGY_ARCH}" >&2; exit 1 ;; esac \
-    && curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o /tmp/agy-manifest.json \
-        "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests/linux_${AGY_ARCH}.json" \
-    && AGY_LATEST="$(jq -r '.version // empty' /tmp/agy-manifest.json)" \
-    && AGY_URL="$(jq -r '.url // empty' /tmp/agy-manifest.json)" \
-    && AGY_SHA512="$(jq -r '.sha512 // empty' /tmp/agy-manifest.json)" \
-    && if [ -z "${AGY_LATEST}" ] || [ -z "${AGY_URL}" ] || [ -z "${AGY_SHA512}" ]; then \
-        echo "Malformed Antigravity CLI manifest" >&2; exit 1; fi \
-    && if [ "${ANTIGRAVITY_VERSION}" != "latest" ] && [ "${ANTIGRAVITY_VERSION}" != "${AGY_LATEST}" ]; then \
-        echo "WARNING: requested Antigravity CLI ${ANTIGRAVITY_VERSION}, but upstream manifest serves ${AGY_LATEST}; installing ${AGY_LATEST}" >&2; fi \
-    && curl -fsSL --retry 10 --retry-all-errors --retry-delay 2 -o /tmp/agy.tar.gz "${AGY_URL}" \
-    && echo "${AGY_SHA512}  /tmp/agy.tar.gz" | sha512sum -c - \
-    && tar -xzf /tmp/agy.tar.gz -C /tmp \
-    && install -m 0755 /tmp/antigravity /usr/local/bin/agy \
-    && /usr/local/bin/agy --version \
-    && rm -rf /tmp/agy-manifest.json /tmp/agy.tar.gz /tmp/antigravity
-
-# === 5. opencode（npm，最高频）===
+# === 3. opencode（npm，最高频）===
 # 官方 npm 包 @opencode/cli（2.x）。postinstall 会把命中平台的二进制硬链进包内
 # bin/，因此装完裁掉其余平台包不影响运行。
 # rm -rf 必须与 install 在同一 RUN 内：Docker 层叠加，
@@ -100,7 +64,7 @@ RUN npm install -g @opencode/cli@${OPENCODE_VERSION} \
               /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-x64-baseline-musl \
               /usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-x64-musl
 
-# === 6. openchamber（pnpm，最高频）===
+# === 4. openchamber（pnpm，最高频）===
 # OpenChamber Web UI（@openchamber/web），运行时托管 opencode serve，对外提供 4096 端口。
 # node-pty ABI 失配回退 node-gyp 编译所需的 python3-dev 由 Base 层提供。
 # - CI=true 让 pnpm 跳过全局目录变更时的交互确认（构建容器内无 TTY）。
@@ -120,7 +84,7 @@ RUN env HOME=/root PNPM_HOME=/opt/pnpm CI=true \
     && chown -R root:root /opt/pnpm \
     && openchamber --version
 
-# === 7. magpie（静态 CLI/Web 二进制直装，排最底；不参与自动更新与通知）===
+# === 5. magpie（静态 CLI/Web 二进制直装，排最底；不参与自动更新与通知）===
 # 从官方发布清单（usemagpie.ai/api/latest）拉取静态无 GUI 构建（magpie-cli-linux-<arch>，
 # 内嵌完整 Web UI + 统一模型网关 + CLI，零 GTK/WebKitGTK 依赖），优先 R2 下载、失败回退
 # GitHub Release，严格校验 SHA-256 后落盘 /usr/local/bin/magpie。
