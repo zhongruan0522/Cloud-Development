@@ -34,15 +34,16 @@ init_and_start_magpie() {
     mkdir -p "${RUN_HOME}/.config/magpie" "${RUN_HOME}/.cache/magpie"
 
     supervisorctl_start magpie || { log_fatal "Magpie 拉起失败"; return 1; }
-    # Web UI 入口状态行：地址取 Magpie 本次启动打印的横幅——程序日志里最后一个启动
-    # 分隔行之后带登录链接的行（"magpie web on <链接>" 与各 "on the network <链接>"）。
-    # 链接的规则（对外地址 MAGPIE_PUBLIC_URL、TLS、本机各地址的枚举）以 Magpie 为准，
-    # 这里不另拼。密钥是随机生成的（MAGPIE_WEB_KEY_GENERATED=1）时链接原样输出，含
-    # 登录密钥，只写容器 stdout（log_link），不落任务日志——容器日志里取得登录链接的
+    # Web UI 入口状态行：入口地址取 Magpie 本次启动打印的横幅——程序日志里最后一个启动
+    # 分隔行之后的 "magpie web on <地址>" 与各 "on the network <地址>" 行（横幅只留入口
+    # 地址，密钥不打进程序日志）。链接的规则（对外地址 MAGPIE_PUBLIC_URL、TLS、本机各地
+    # 址的枚举）以 Magpie 为准，这里不另拼。带密钥的登录链接经 magpie web link 取；密钥
+    # 是随机生成的（MAGPIE_WEB_KEY_GENERATED=1）时以 log_link 原样输出（取不到时退回
+    # 入口地址手工拼 ?k=），只写容器 stdout，不落任务日志——容器日志里取得登录链接的
     # 地方；密钥是固定值时去掉查询串只留入口地址，并另打一行登录办法（log_status）。
-    local log="${PROGRAM_LOG_DIR}/magpie.log" start line
+    local log="${PROGRAM_LOG_DIR}/magpie.log" start line keyed i
     local -a links=()
-    for _ in $(seq 1 30); do
+    for i in $(seq 1 30); do
         start="$(grep -n '^===== [0-9-]\{10\} [0-9:]\{8\} 启动 magpie =====$' "${log}" | tail -n 1 | cut -d: -f1)"
         if [ -z "${start}" ]; then
             log_fatal "程序日志 ${log} 里没有本次启动的分隔行"
@@ -51,7 +52,7 @@ init_and_start_magpie() {
         links=()
         while IFS= read -r line; do
             case "${line}" in
-                *'/?k='*)
+                *'magpie web on'*|*'on the network'*)
                     [[ "${line}" =~ (https?://[^[:space:]]+) ]] && links+=("${BASH_REMATCH[1]}")
                     ;;
             esac
@@ -60,13 +61,19 @@ init_and_start_magpie() {
         sleep 0.5
     done
     if [ "${#links[@]}" -eq 0 ]; then
-        log_fatal "Magpie 启动后 15 秒内未在程序日志里打印登录链接（横幅格式可能已变，见 ${log}）"
+        log_fatal "Magpie 启动后 15 秒内未在程序日志里打印 Web 入口地址（横幅格式可能已变，见 ${log}）"
         return 1
     fi
+    keyed=""
+    for i in $(seq 1 30); do
+        keyed="$(timeout 5 runuser -u development -- env HOME="${RUN_HOME}" /usr/local/bin/magpie web link 2>/dev/null \
+            | grep -oE 'https?://[^[:space:]]+' | head -n 1)"
+        [ -n "${keyed}" ] && break
+        sleep 0.5
+    done
     if [ "${MAGPIE_WEB_KEY_GENERATED:-0}" = "1" ]; then
-        for line in "${links[@]}"; do
-            log_link "[第三波][Magpie] - Web UI ${line}"
-        done
+        [ -z "${keyed}" ] && keyed="${links[0]}?k=${MAGPIE_WEB_KEY}"
+        log_link "[第三波][Magpie] - Web UI ${keyed}"
     else
         for line in "${links[@]}"; do
             log_status "[第三波][Magpie] - Web UI ${line%%\?*}"
